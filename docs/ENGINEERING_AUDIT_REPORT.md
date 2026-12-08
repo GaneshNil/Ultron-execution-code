@@ -1,4 +1,6 @@
-# Phase 1 engineering audit and implementation
+# ULTRON engineering audit and implementation
+
+## Phase 1 baseline
 
 The baseline was clean at `c414b087614c33653c6d1a7aa57304e44592fac8`. Its 53 tracked files included 39 Python modules, three batch launchers, the setup script, Gemini declarations and prompt, two dashboard templates, vendored CryptoJS and two TLS identities. There was no earlier phase handover or checked-in test suite. Static characterization preceded execution of the replacement controls.
 
@@ -23,3 +25,11 @@ The desktop entry point is `main.main`. PyQt handles local interaction on its ma
 | Other integrations | Playwright real-profile automation, unrestricted send, shell/settings, task scheduling, game operations, alternate STT/TTS/LLM and dormant record managers are gated before import side effects. |
 
 See the review matrix for corrections made after the independent snapshot, and the feature matrices for compatibility limits. [Review resolution](REVIEW_RESOLUTION_MATRIX.md) · [Dependencies](FEATURE_DEPENDENCY_MATRIX.md)
+
+## Phase 2 independent review implementation
+
+Revision `da02473` closes the portable defects identified against `d1a135d`. The dispatcher now distinguishes its own deadline from a dependency failure. A timeout revokes a queued claim but does not release a worker that has begun. One state-changing model action may be in flight per runtime Policy. Reads remain independently available. Approval, argument and workspace resource checks still occur inside the existing policy boundary. Failed and completed actions share the reply's correlation ID.
+
+The Windows executor is bound to its owning Policy. The approved operation and value remain fixed as the request crosses the platform adapter. A deadline check before each built-in effect prevents stale work from starting after a scheduling or transaction wait. An already-entered OS call or SQLite commit may still finish. Such a call stays reserved and cannot overlap another model mutation until its worker returns.
+
+Ruff now gates all first-party Python while historical modules retain their import guards. CI enforces both measured coverage thresholds. Empty files remain an approved, quota-bound transfer case. Workspace and credential formats, the Windows dependency lock, and deployed provider configuration are unchanged. The portable review is GO. Standard-user Windows, physical phone and live provider evidence are still required for privileged release and Phase 3 promotion. [Resolution matrix](REVIEW_RESOLUTION_MATRIX.md#phase-2-independent-review) · [Test report](TEST_REPORT.md#phase-2-independent-review)

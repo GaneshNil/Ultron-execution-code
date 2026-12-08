@@ -19,3 +19,9 @@ Audit records contain timestamp, correlation ID, source, fixed operation, risk a
 ## Phase 2 registry contract
 
 Each static operation records its input fields, output schema, source, risk, dependencies, optional native capability and resource owner, timeout, cancellation and audit behavior. The dispatcher adds result status and code. A native OS handoff reports the accepted handoff. The app cannot guarantee a later screen state or message send. The Windows platform adapter accepts the internal authority only after a policy claim. The app exposes no automatic extension loader. [Extension guide](EXTENSION_DEVELOPMENT_GUIDE.md)
+
+### Deadline and native permit handling
+
+A queued request can be revoked before claim. A claimed worker checks stop and deadline before its protected effect. The dispatcher reports indeterminate results for a timed-out mutation that has started. Overlapping model mutations are denied until the worker settles, while read-only status remains available. The audit correlates the deadline and the worker's final result. A dependency's own timeout has a separate failure classification.
+
+The native executor and permit are bound to the Policy instance. The permit matches the approved action and value and becomes unusable when its worker finishes. The process still assumes trusted application code. For the dashboard, a zero-byte upload follows the same file limits, local review, content digest and device namespace as any other approved file.

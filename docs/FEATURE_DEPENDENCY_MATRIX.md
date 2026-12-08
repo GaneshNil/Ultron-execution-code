@@ -20,3 +20,7 @@
 | Tool dispatcher | Static catalogue, Policy, workspace and guarded desktop platform | Approval, expiry, exact argument/resource binding and cancellation still govern the same operations. |
 | Windows launcher | Installer readiness marker, isolated Python and hashed runtime lock | Failed package installation or a changed lock disables launcher readiness until setup completes. |
 | Local development | Hash-locked Python test group | Linux tests run without native Windows libraries or paid provider calls. Native Windows and physical phone checks are separate. |
+
+### Phase 2 review interaction
+
+Policy now owns each dispatched worker's deadline, cancellation signal and mutating reservation. The native and SQLite adapters check the signal before an effect. The dispatcher can return an indeterminate result while Policy retains the claimed worker, and it uses the same audit ID after settlement. Provider reconnect and stop invalidate outstanding claims. Dashboard scopes, file quotas and device revocation remain independently enforced. [Test evidence](TEST_REPORT.md#phase-2-independent-review)

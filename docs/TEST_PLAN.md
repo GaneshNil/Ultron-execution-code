@@ -1,4 +1,6 @@
-# Phase 1 verification plan
+# ULTRON verification plan
+
+## Shared and native acceptance
 
 Run from repository root using a host with FastAPI, httpx, uvicorn, cryptography, psutil and pytest. Native Windows tests additionally require pywin32. Qt tests require PyQt6. Use a temporary profile and a dedicated ordinary Windows account.
 
@@ -22,3 +24,9 @@ Create a disposable CPython 3.11 environment and install tests/requirements-ci.l
 To regenerate the shared lock, use `uv pip compile --universal --python-version 3.11 --only-binary :all: --generate-hashes --default-index https://pypi.org/simple -c requirements-win.lock -o tests/requirements-ci.lock tests/requirements-ci.in`. The tracked Windows runtime lock remains the application lock.
 
 Compare future coverage with the measured 72% branch-enabled shared baseline. Prioritize the lower-coverage dashboard device management branches, stop during PCM input and native storage initialization. No overall percentage substitutes for those behavior and security checks. [Results](TEST_REPORT.md)
+
+### Phase 2 review gates
+
+Ruff applies to every first-party Python file. Nineteen import-blocked historical modules retain narrow style/unused-code suppressions. The undefined-name rule still applies to those files. The client scripts continue through the JavaScript suite.
+
+CI runs `python -m coverage report` with a configured overall floor of 70% and separately runs `python -m coverage report --fail-under=82 --include="core/policy.py,core/tool_dispatch.py,dashboard/server.py,dashboard/transport.py,memory/config_manager.py"`. These thresholds protect the previously measured shared baseline and high-risk ingress, dispatch and credential boundaries. Continue to prioritize native acceptance and unmeasured platform behavior. [Measured review results](TEST_REPORT.md#phase-2-independent-review)

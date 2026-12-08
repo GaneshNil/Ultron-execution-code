@@ -26,3 +26,12 @@
 | Windows/Linux hosted CI | IMPLEMENTED_NOT_VERIFIED | Workflow parses and its commands passed locally where applicable. Hosted runs are pending. |
 | Native Windows app, capture, microphone, credential, ACL and TLS paths | BLOCKED | Same Windows and physical device release gates as Phase 1. No simulated result clears a native gate. |
 | Gemini Live deployment | IMPLEMENTED_NOT_VERIFIED | Existing model retained. Provider, config and authorization tested with fakes. Real session and successor model qualification remain open. |
+
+### Phase 2 review updates
+
+| Feature | Status | Verified behavior and open checks |
+|---|---|---|
+| Tool execution deadlines and emergency stop | VERIFIED_WORKING | Portable tests cover queued revocation, late completions, workspace rollback, structured outcomes and in-flight mutation denial. Windows effects already handed to the OS remain indeterminate until settled. |
+| Native execution authority | WORKING_WITH_LIMITATIONS | Portable tests cover Policy-bound claims and rejected replay. Actual Win32 handoffs remain BLOCKED. |
+| Empty file transfers | VERIFIED_WORKING | Synthetic pairing, explicit local approval, digest, zero-byte round trip and device isolation. |
+| Lint and coverage enforcement | VERIFIED_WORKING | Gates pass in the locked portable environment. Hosted GitHub execution remains unverified. |

@@ -1,6 +1,6 @@
 # ULTRON desktop assistant
 
-ULTRON uses Gemini Live for voice and text, a PyQt6 HUD for local control, and a separately paired phone dashboard. This checkout contains Phase 1 security changes. Windows 11 privileged use is **NO-GO** pending native acceptance tests. [Phase 1 handover](docs/PHASE_01_HANDOVER.md)
+ULTRON uses Gemini Live for voice and text, a PyQt6 HUD for local control, and a separately paired phone dashboard. This checkout includes the Phase 2 architecture and review fixes. Windows 11 privileged use is **NO-GO** pending native acceptance tests. [Phase 2 handover](docs/PHASE_02_HANDOVER.md)
 
 ## Windows setup for controlled testing
 
