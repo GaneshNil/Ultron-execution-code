@@ -1,3 +1,7 @@
+
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
 from utils.env import get_os, get_base_dir
 import json
 import os

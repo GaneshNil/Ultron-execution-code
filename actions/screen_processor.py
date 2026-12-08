@@ -1,4 +1,8 @@
 from __future__ import annotations
+
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
 from utils.env import get_api_key, get_os, load_config, save_config_key, get_base_dir
 
 import asyncio

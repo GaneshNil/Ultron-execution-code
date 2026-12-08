@@ -3,6 +3,7 @@ from datetime import datetime
 from threading import RLock
 from pathlib import Path
 import sys
+from core.workspace import ordinary_path
 
 
 def get_base_dir() -> Path:
@@ -28,97 +29,29 @@ def _empty_memory() -> dict:
     }
 
 def load_memory() -> dict:
-    if not MEMORY_PATH.exists():
-        return _empty_memory()
     with _lock:
         try:
+            ordinary_path(MEMORY_PATH, file=True)
+            if not MEMORY_PATH.exists() or MEMORY_PATH.stat().st_size > 1024 * 1024:
+                return _empty_memory()
             data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 base = _empty_memory()
                 for key in base:
-                    if key not in data:
+                    if not isinstance(data.get(key), dict):
                         data[key] = {}
                 return data
             return _empty_memory()
         except Exception as e:
-            print(f"[Memory] ⚠️ Load error: {e}")
+            print("[Memory] Existing memory unavailable.")
             return _empty_memory()
 
-def _all_entries(memory: dict) -> list[tuple]:
-    entries = []
-    for cat, items in memory.items():
-        if not isinstance(items, dict):
-            continue
-        for key, entry in items.items():
-            if isinstance(entry, dict) and "value" in entry:
-                entries.append((cat, key, entry))
-    return entries
+def save_memory(*args, **kwargs):
+    raise PermissionError("Legacy memory is read-only. Use the reviewed save_memory operation.")
 
 
-def _trim_to_limit(memory: dict) -> dict:
-    current_len = len(json.dumps(memory, ensure_ascii=False))
-    if current_len <= MEMORY_MAX_CHARS:
-        return memory
-    entries = _all_entries(memory)
-    entries.sort(key=lambda t: t[2].get("updated", "0000-00-00"))
-    for cat, key, entry in entries:
-        if current_len <= MEMORY_MAX_CHARS:
-            break
-        del memory[cat][key]
-        print(f"[Memory] 🗑️  Trimmed {cat}/{key}")
-        current_len -= len(json.dumps(key, ensure_ascii=False)) + len(json.dumps(entry, ensure_ascii=False)) + 4
-    return memory
+update_memory = save_memory
 
-def save_memory(memory: dict) -> None:
-    if not isinstance(memory, dict):
-        return
-    memory = _trim_to_limit(memory)
-    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with _lock:
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-
-def _truncate_value(val: str) -> str:
-    if isinstance(val, str) and len(val) > MAX_VALUE_LENGTH:
-        return val[:MAX_VALUE_LENGTH].rstrip() + "…"
-    return val
-
-
-def _recursive_update(target: dict, updates: dict) -> bool:
-    changed = False
-    for key, value in updates.items():
-        if value is None:
-            continue
-        if isinstance(value, str) and not value.strip():
-            continue
-        if isinstance(value, dict) and "value" not in value:
-            if key not in target or not isinstance(target[key], dict):
-                target[key] = {}
-                changed = True
-            if _recursive_update(target[key], value):
-                changed = True
-        else:
-            new_val  = _truncate_value(str(value["value"] if isinstance(value, dict) else value))
-            entry    = {"value": new_val, "updated": datetime.now().strftime("%Y-%m-%d")}
-            existing = target.get(key, {})
-            if not isinstance(existing, dict) or existing.get("value") != new_val:
-                target[key] = entry
-                changed = True
-    return changed
-
-
-def update_memory(memory_update: dict) -> dict:
-    if not isinstance(memory_update, dict) or not memory_update:
-        return load_memory()
-    with _lock:
-        memory = load_memory()
-        if _recursive_update(memory, memory_update):
-            save_memory(memory)
-            print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
-        return memory
 
 def format_memory_for_prompt(memory: dict | None) -> str:
     if not memory:
@@ -196,23 +129,6 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
     return result + "\n"
 
-def remember(key: str, value: str, category: str = "notes") -> str:
-    valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes"}
-    if category not in valid:
-        category = "notes"
-    update_memory({category: {key: {"value": value}}})
-    return f"Remembered: {category}/{key} = {value}"
-
-
-def forget(key: str, category: str = "notes") -> str:
-    memory = load_memory()
-    cat    = memory.get(category, {})
-    if key in cat:
-        del cat[key]
-        memory[category] = cat
-        save_memory(memory)
-        return f"Forgotten: {category}/{key}"
-    return f"Not found: {category}/{key}"
-
-
-forget_memory = forget
+remember = save_memory
+forget = save_memory
+forget_memory = save_memory

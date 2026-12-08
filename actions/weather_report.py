@@ -1,3 +1,7 @@
+
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
 import webbrowser
 from urllib.parse import quote_plus
 

@@ -1,3 +1,7 @@
+
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
 #youtube_video.py
 from utils.env import get_api_key, get_base_dir, get_os, is_linux, is_mac, is_windows
 import json

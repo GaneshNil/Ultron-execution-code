@@ -7,9 +7,7 @@ and automatically launches ULTRON (main.py) if it is not already running.
 Usage:
     python wake_service.py
     
-Add to Windows Startup for always-on wake word detection:
-    1. Press Win+R, type "shell:startup"
-    2. Create a shortcut to: pythonw.exe "C:\\path\\to\\wake_service.py"
+Use the console launcher to consent to this listening session.
 """
 
 import os
@@ -46,12 +44,20 @@ MAIN_SCRIPT = BASE_DIR / "main.py"
 
 def _is_ultron_running() -> bool:
     """Check if main.py is already running via socket probe to port 39152."""
-    import socket
-    try:
-        with socket.create_connection(("127.0.0.1", 39152), timeout=0.1):
+    if sys.platform == "win32":
+        from core.instance import acquire
+        handle = acquire()
+        if handle is None:
             return True
-    except (socket.timeout, ConnectionRefusedError, OSError):
+        handle.Close()
         return False
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", 39152))
+        except OSError:
+            return True
+    return False
 
 
 def _launch_ultron() -> bool:
@@ -102,6 +108,8 @@ def main():
     with the Google Web Speech API (free, no key required).
     Falls back to offline Vosk if available.
     """
+    if sys.stdin is None or not sys.stdin.isatty():
+        return
     try:
         import speech_recognition as sr
     except ImportError:
@@ -111,6 +119,8 @@ def main():
         print("=" * 60)
         sys.exit(1)
 
+    if input("Send wake-listener microphone samples to Google Speech until stopped? Type LISTEN: ").strip() != "LISTEN":
+        return
     recognizer = sr.Recognizer()
     recognizer.energy_threshold = 300       # sensitivity (lower = more sensitive)
     recognizer.dynamic_energy_threshold = True
@@ -125,7 +135,6 @@ def main():
         sys.exit(1)
 
     _log("🎙️  Wake word service started")
-    _log(f"📂 JARVIS script: {MAIN_SCRIPT}")
     _log(f"🔑 Wake phrases: {', '.join(WAKE_PHRASES)}")
     _log("👂 Listening...")
 
@@ -137,6 +146,8 @@ def main():
 
     while True:
         try:
+            if _is_ultron_running():
+                return
             with mic as source:
                 try:
                     audio = recognizer.listen(
@@ -156,6 +167,9 @@ def main():
                     continue
             except Exception:
                 pass
+
+            if _is_ultron_running():
+                return
 
             # Try to recognize speech
             text = ""
@@ -178,7 +192,7 @@ def main():
                 continue
 
             text_lower = text.lower().strip()
-            _log(f"🗣️  Heard: \"{text_lower}\"")
+
 
             # Check if any wake phrase is in the recognized text
             wake_detected = any(phrase in text_lower for phrase in WAKE_PHRASES)
@@ -193,8 +207,8 @@ def main():
                     success = _launch_ultron()
                     if success:
                         _log("✅ ULTRON launched successfully!")
-                        _log(f"⏳ Cooling down for {COOLDOWN_AFTER_LAUNCH}s...")
-                        time.sleep(COOLDOWN_AFTER_LAUNCH)
+                        _log("Wake listener stopped. Desktop microphone control is now active.")
+                        return
                     else:
                         _log("❌ Failed to launch ULTRON.")
 

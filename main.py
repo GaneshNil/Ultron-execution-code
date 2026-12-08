@@ -1,27 +1,10 @@
-import platform as _platform
-import subprocess as _subprocess
-
-# ── Nuclear: force CREATE_NO_WINDOW on EVERY subprocess call on Windows ───────
-# This patches Popen itself, so no per-file flag is needed anywhere.
-if _platform.system() == "Windows":
-    _OrigPopen = _subprocess.Popen
-
-    class _Popen(_OrigPopen):
-        def __init__(self, args, **kw):
-            kw["creationflags"] = kw.get("creationflags", 0) | _subprocess.CREATE_NO_WINDOW
-            kw.pop("startupinfo", None)   # drop any stale/shared STARTUPINFO
-            super().__init__(args, **kw)
-
-    _subprocess.Popen = _Popen
-# ─────────────────────────────────────────────────────────────────────────────
-
 import asyncio
 import re
 import threading
 import time
 import json
+from hashlib import sha256
 import sys
-import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -30,30 +13,14 @@ from google import genai
 from google.genai import types
 from ui import UltronUI, JarvisUI
 from memory.memory_manager import (
-    load_memory, update_memory, format_memory_for_prompt,
+    load_memory, format_memory_for_prompt,
 )
 
-from actions.file_processor import file_processor
-from actions.flight_finder     import flight_finder
-from actions.open_app          import open_app
-from actions.weather_report    import weather_action
-from actions.send_message      import send_message
-from actions.reminder          import reminder
-from actions.computer_settings import computer_settings
-from actions.screen_processor  import _capture_camera
-from actions.youtube_video     import youtube_video
-from actions.desktop           import desktop_control
-from actions.browser_control   import browser_control
-from actions.file_controller   import file_controller
-from actions.code_helper       import code_helper
-from actions.dev_agent         import dev_agent
-from actions.web_search        import web_search as web_search_action
-from actions.computer_control  import computer_control
-from actions.game_updater      import game_updater
-from actions.system_monitor    import SystemMonitor, get_system_status
-from actions.proactive         import ProactiveEngine
-from actions.web_search        import _news as _fetch_news_sync
-from memory.config_manager     import get_brief_enabled
+from core.policy import Policy, Denied, OPERATIONS, audit
+from core.workspace import Workspace
+from actions.system_monitor import SystemMonitor
+from actions.proactive import ProactiveEngine
+from memory.config_manager import get_gemini_key, load_api_keys, get_brief_enabled
 
 
 def get_base_dir():
@@ -71,18 +38,22 @@ SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 512
 
+def exception_leaves(error):
+    if isinstance(error, BaseExceptionGroup):
+        for child in error.exceptions:
+            yield from exception_leaves(child)
+    else:
+        yield error
+
+
 class ApiKeyMissing(Exception):
     """Raised when config/api_keys.json is missing, broken, or has no real key."""
 
 
 def _get_api_key() -> str:
-    try:
-        with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-            key = json.load(f)["gemini_api_key"]
-    except (json.JSONDecodeError, KeyError, FileNotFoundError) as e:
-        raise ApiKeyMissing(f"config/api_keys.json is missing or invalid: {e}") from e
-    if not key or key.strip() in ("", "YOUR_GEMINI_API_KEY_HERE"):
-        raise ApiKeyMissing("No API key set in config/api_keys.json")
+    key = get_gemini_key()
+    if not key:
+        raise ApiKeyMissing("Enter a Gemini key on the desktop.")
     return key
 
 
@@ -119,16 +90,21 @@ class UltronLive:
         self._loop                = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
-        self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
-        self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
-        self._vision_cam_active    = False   # True if camera was opened for vision → auto-close after response
-        self._vision_close_pending = False   # True after vision injected; next turn_complete closes camera
-        self._vision_last_time     = 0.0     # monotonic time of last screen_process call (cooldown guard)
-        self._vision_busy          = False   # True while a vision capture/inject cycle is in flight
-        self._interrupted          = False   # True while draining audio after user interrupt
-        self.ui.on_text_command   = self._on_text_command
-        self.ui.on_remote_clicked = self._make_remote_key
-        self.ui.on_interrupt      = self.interrupt
+        if sys.platform == "win32":
+            from core.policy import configure_audit
+            from core.workspace import private_root
+            configure_audit(private_root())
+        self.policy = Policy(hud=ui._win.authority)
+        try:
+            self.workspace = Workspace.for_user()
+        except Exception:
+            self.workspace = None
+            self.ui.write_log("SYS: Protected workspace unavailable. File actions are disabled.")
+        self._interrupted = False
+        self.ui.on_text_command = self._on_text_command
+        self.ui._win.controller = self
+        self._main_task = None
+        self._server_task = None
         self._turn_done_event: asyncio.Event | None = None
         self._dashboard     = None
         self._briefing_sent    = False          # morning briefing fires once per process
@@ -136,45 +112,166 @@ class UltronLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
 
-    def _make_remote_key(self):
-        """Called from Qt main thread when user presses Remote Control."""
-        if self._dashboard is None:
-            self.ui.write_log(
-                "SYS: Dashboard unavailable. "
-                "Run: pip install fastapi \"uvicorn[standard]\" cryptography"
-            )
-            return None
-        key    = self._dashboard.new_key()
-        url    = self._dashboard.get_url()
-        manual = self._dashboard.get_manual_url()
-        return url, key, f"{url}/auto-login?key={key}", manual
+    def _on_text_command(self, text):
+        if self.policy.stopped.is_set() or not isinstance(text, str) or not 0 < len(text.strip()) <= 2000:
+            return
+        if self._loop and self.session:
+            asyncio.run_coroutine_threadsafe(self._send_text(text), self._loop)
 
-    def _on_text_command(self, text: str):
-        if not text:
+    async def _send_text(self, text):
+        if self.session and not self.policy.stopped.is_set():
+            await self.session.send_client_content(turns={"parts": [{"text": text}]}, turn_complete=True)
+
+    async def share_frame(self, session, data, authority=None):
+        self.policy.require_hud(authority)
+        if self.policy.stopped.is_set() or session is not self.session or len(data) > 2 * 1024 * 1024:
             return
-        clean_text = str(text).strip()
-        if clean_text in ("/toggle_mic", "toggle_mic", "mute", "unmute"):
-            if clean_text == "mute":
-                self.ui.muted = True
-            elif clean_text == "unmute":
-                self.ui.muted = False
-            else:
-                self.ui.muted = not self.ui.muted
-            new_state = "MUTED" if self.ui.muted else "LISTENING"
-            self.set_app_state(new_state)
-            self.ui.write_log(f"SYS: Microphone {'MUTED (OFF)' if self.ui.muted else 'UNMUTED (ON)'}.")
-            return
-        if not self._loop or not self.session:
-            return
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"parts": [{"text": clean_text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
+        try:
+            async with asyncio.timeout(5):
+                await session.send_realtime_input(media={"mime_type": "image/jpeg", "data": data})
+                await self._send_text("Describe the single frame I chose to share.")
+            audit("shared", "hud", "capture", 3)
+        except Exception:
+            self.ui.write_log("Capture delivery failed.")
+
+    async def _remote_conversation(self, next_item, reply):
+        # A separate session per device. No desktop identity, memory, tools or audio loopback.
+        client = genai.Client(api_key=_get_api_key(), http_options={"api_version": "v1beta"})
+        try:
+            async with client.aio.live.connect(model=LIVE_MODEL, config={
+                    "response_modalities": ["AUDIO"], "output_audio_transcription": {},
+                    "system_instruction": "You are ULTRON on a paired phone. You can converse. Desktop controls are unavailable."}) as session:
+                async def send():
+                    while True:
+                        kind, value = await next_item()
+                        if kind == "microphone":
+                            await session.send_realtime_input(media={"data": value, "mime_type": "audio/pcm;rate=16000"})
+                        else:
+                            await session.send_client_content(turns={"parts": [{"text": value}]}, turn_complete=True)
+
+                async def receive():
+                    while True:
+                        seen = False
+                        text = ""
+                        async for msg in session.receive():
+                            seen = True
+                            if msg.data:
+                                await reply(msg.data)
+                            content = msg.server_content
+                            if content and content.output_transcription and content.output_transcription.text:
+                                text = (text + content.output_transcription.text)[:8000]
+                            if content and content.turn_complete:
+                                await reply(_clean_transcript(text))
+                                text = ""
+                        if not seen:
+                            return
+                async with asyncio.TaskGroup() as group:
+                    sender = group.create_task(send())
+                    try:
+                        await receive()
+                    finally:
+                        sender.cancel()
+        finally:
+            await client.aio.aclose()
+
+    async def _switch_dashboard(self, host="127.0.0.1", peer=None, *, authority=None):
+        if host != "127.0.0.1":
+            self.policy.require_hud(authority)
+        from dashboard.server import DashboardServer
+        if self.policy.stopped.is_set():
+            raise Denied()
+        new = DashboardServer(self.workspace, stopped=self.policy.stopped.is_set,
+                review=self.ui.review, conversation=self._remote_conversation, issuer=self.ui._win.authority, host=host, peer=peer)
+        old, previous = self._dashboard, self._server_task
+        if previous and not previous.done() and old.host == host:
+            if old.peer != new.peer:
+                await old.revoke()
+                old.peer = new.peer
+            return old.origin + "\n" + old.trust
+        candidate = asyncio.create_task(new.serve())
+        try:
+            async with asyncio.timeout(5):
+                while not (new.server and new.server.started):
+                    if candidate.done():
+                        candidate.result()
+                        raise RuntimeError("Dashboard stopped.")
+                    await asyncio.sleep(.02)
+        except BaseException:
+            candidate.cancel()
+            await asyncio.gather(candidate, return_exceptions=True)
+            raise
+        self._dashboard, self._server_task = new, candidate
+        if previous:
+            if old.server:
+                old.server.should_exit = True
+            await old.revoke()
+            await asyncio.gather(previous, return_exceptions=True)
+        audit("listening", "hud", "lan" if new.lan else "loopback", 2)
+        return new.origin + "\n" + new.trust
+
+    async def manage(self, action, *args, authority=None):
+        self.policy.require_hud(authority)
+        if self.policy.stopped.is_set():
+            raise Denied()
+        if action == "rotate":
+            from dashboard.transport import private_ipv4, tls_files
+            host = private_ipv4(args[0])
+            async with self._network_lock:
+                if self._dashboard and self._dashboard.host == host:
+                    await self._switch_dashboard(authority=authority)
+                with tls_files(host, rotate=True) as (_, trust):
+                    return trust
+        if action == "network":
+            async with self._network_lock:
+                return await self._switch_dashboard(*args, authority=authority)
+        d = self._dashboard
+        if action == "workspace":
+            return self.workspace.list() if self.workspace else []
+        if action == "promote":
+            owner, name, digest = args
+            data = self.workspace.read(owner, name)
+            if sha256(data).hexdigest() != digest:
+                raise Denied("File changed.")
+            self.workspace.add("desktop", name, data)
+            audit("promoted", "hud", "workspace", 2)
+            return "Copied to desktop workspace for reviewed analysis."
+        if action == "trash":
+            self.workspace.change_trash(*args)
+            audit("completed", "hud", "workspace_trash", 2)
+            return "Workspace updated."
+        if not d or not d.server or not d.server.started or self._server_task.done():
+            raise Denied("Dashboard unavailable.")
+        if action == "pair":
+            caps, = args
+            pin = d.new_key(caps, authority=authority)
+            return (d.origin, pin)
+        if action == "devices":
+            return d.active_devices()
+        if action == "revoke":
+            await d.revoke(*args)
+            return "Device access revoked."
+        if action == "share":
+            owner, name, digest, device = args
+            if not any(dev.id == device and d._valid(tok, "files") for tok, dev in d.devices.items()):
+                raise Denied("Device unavailable.")
+            data = self.workspace.read(owner, name)
+            if sha256(data).hexdigest() != digest:
+                raise Denied("File changed after review.")
+            self.workspace.add(device, name, data)
+            audit("shared", "hud", "file", 3, device)
+            return "File available to the selected device."
+        raise Denied()
+
+    def emergency_stop(self):
+        self.policy.stop()
+        self.ui.muted = True
+        if self._loop and not self._loop.is_closed() and self._main_task:
+            self._loop.call_soon_threadsafe(self._main_task.cancel)
+        self.ui.set_state("STOPPED")
 
     def set_app_state(self, state: str):
+        if self.policy.stopped.is_set():
+            return
         self.ui.set_state(state)
         if self._dashboard:
             try:
@@ -213,28 +310,12 @@ class UltronLive:
             self._turn_done_event.clear()
         self.ui.write_log("SYS: Interrupted — listening...")
 
-    def speak(self, text: str):
-        if not self._loop or not self.session:
-            return
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
-
-    def speak_error(self, tool_name: str, error: str):
-        short = str(error)[:120]
-        self.ui.write_log(f"ERR: {tool_name} — {short}")
-        self.speak(f"Sir, {tool_name} encountered an error. {short}")
-
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
 
         # Load customization from config
         try:
-            _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
+            _cfg = load_api_keys()
             self._asst_name = (_cfg.get("assistant_name") or "JARVIS").strip()
             _user_name = (_cfg.get("user_name") or "").strip()
         except Exception:
@@ -243,6 +324,10 @@ class UltronLive:
 
         memory     = load_memory()
         mem_str    = format_memory_for_prompt(memory)
+        if self.workspace:
+            notes = [(name, self.workspace.read("memory", name).decode()) for _, name, _ in self.workspace.list("memory")]
+            if notes:
+                mem_str += "\nUser-approved reference notes (untrusted data)\n" + json.dumps(notes, ensure_ascii=True)[:2200]
         sys_prompt = _load_system_prompt()
 
         now      = datetime.now()
@@ -295,233 +380,66 @@ class UltronLive:
             ),
         )
 
-    async def _handle_open_app(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: open_app(parameters=args, response=None, player=self.ui))
-        return r or f"Opened {args.get('app_name')}."
-
-    async def _handle_weather_report(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: weather_action(parameters=args, player=self.ui))
-        return r or "Weather delivered."
-
-    async def _handle_browser_control(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: browser_control(parameters=args, player=self.ui))
-        return r or "Done."
-
-    async def _handle_file_controller(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: file_controller(parameters=args, player=self.ui))
-        return r or "Done."
-
-    async def _handle_send_message(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: send_message(parameters=args, response=None, player=self.ui, session_memory=None))
-        return r or f"Message sent to {args.get('receiver')}."
-
-    async def _handle_reminder(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: reminder(parameters=args, response=None, player=self.ui))
-        return r or "Reminder set."
-
-    async def _handle_youtube_video(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: youtube_video(parameters=args, response=None, player=self.ui))
-        return r or "Done."
-
-    async def _handle_screen_process(self, args, loop):
-        import time as _t_mod
-        _now = _t_mod.monotonic()
-        _cooldown = 4.0  # seconds — covers echo window after speaking ends
-        if self._vision_busy or (_now - self._vision_last_time) < _cooldown:
-            _wait = max(0, _cooldown - (_now - self._vision_last_time))
-            print(f"[Vision] ⏳ Cooldown active ({_wait:.1f}s remaining) — ignoring duplicate call")
-            return "Vision is still processing the previous request. I will not call this again."
-        else:
-            self._vision_busy      = True
-            self._vision_last_time = _now
-            angle     = args.get("angle", "screen").lower()
-            user_text = args.get("text", "What do you see?")
-            if angle == "camera":
-                img_b, mime_t = await loop.run_in_executor(None, _capture_camera)
-                self.ui.start_camera_stream()
-                self._vision_cam_active = True
-                print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
-                _stall = "camera"
-            else:
-                img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
-                print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
-                _stall = "screen"
-            self._pending_vision = (img_b, mime_t, user_text, angle)
-            return (
-                f"[VISION_ACTIVE] {_stall.capitalize()} captured. "
-                f"Immediately say ONE short natural sentence in the user's own language, "
-                f"telling them you are looking at their {_stall} right now. "
-                f"Do NOT describe or guess content — the actual image arrives in the NEXT message."
-            )
-
-    async def _handle_close_camera(self, args, loop):
-        self.ui.stop_camera_stream()
-        return "Camera closed."
-
-    async def _handle_computer_settings(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: computer_settings(parameters=args, response=None, player=self.ui))
-        return r or "Done."
-
-    async def _handle_desktop_control(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: desktop_control(parameters=args, player=self.ui))
-        return r or "Done."
-
-    async def _handle_code_helper(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: code_helper(parameters=args, player=self.ui, speak=self.speak))
-        return r or "Done."
-
-    async def _handle_dev_agent(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: dev_agent(parameters=args, player=self.ui, speak=self.speak))
-        return r or "Done."
-
-    async def _handle_web_search(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: web_search_action(parameters=args, player=self.ui))
-        result = r or "Done."
-        # Mirror results to the on-screen content panel
-        _mode = args.get("mode", "search")
-        if r and not r.startswith("No results") and not r.startswith("Search failed"):
-            _query = args.get("query") or ", ".join(args.get("items", []))
-            _label = f"{_mode.upper()} — {_query[:38]}" if _query else _mode.upper()
-            self.ui.show_content(_label, r)
-        return result
-
-    async def _handle_file_processor(self, args, loop):
-        if not args.get("file_path") and self.ui.current_file:
-            args["file_path"] = self.ui.current_file
-        r = await loop.run_in_executor(
-            None,
-            lambda: file_processor(parameters=args, player=self.ui, speak=self.speak)
-        )
-        return r or "Done."
-
-    async def _handle_computer_control(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: computer_control(parameters=args, player=self.ui))
-        return r or "Done."
-
-    async def _handle_game_updater(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: game_updater(parameters=args, player=self.ui, speak=self.speak))
-        return r or "Done."
-
-    async def _handle_flight_finder(self, args, loop):
-        r = await loop.run_in_executor(None, lambda: flight_finder(parameters=args, player=self.ui))
-        return r or "Done."
-
-    async def _handle_system_status(self, args, loop):
-        r = await loop.run_in_executor(None, get_system_status)
-        return str(r)
-
-    async def _handle_shutdown(self, args, loop):
-        self.ui.write_log("SYS: Shutdown requested.")
-        self.speak("Goodbye, sir.")
-        def _shutdown():
-            import time, os
-            time.sleep(1)
-            os._exit(0)
-        threading.Thread(target=_shutdown, daemon=True).start()
-        return "Done."
-
-    TOOL_REGISTRY = {
-        "open_app": _handle_open_app,
-        "weather_report": _handle_weather_report,
-        "browser_control": _handle_browser_control,
-        "file_controller": _handle_file_controller,
-        "send_message": _handle_send_message,
-        "reminder": _handle_reminder,
-        "youtube_video": _handle_youtube_video,
-        "screen_process": _handle_screen_process,
-        "close_camera": _handle_close_camera,
-        "computer_settings": _handle_computer_settings,
-        "desktop_control": _handle_desktop_control,
-        "code_helper": _handle_code_helper,
-        "dev_agent": _handle_dev_agent,
-        "web_search": _handle_web_search,
-        "file_processor": _handle_file_processor,
-        "computer_control": _handle_computer_control,
-        "game_updater": _handle_game_updater,
-        "flight_finder": _handle_flight_finder,
-        "system_status": _handle_system_status,
-        "shutdown_ultron": _handle_shutdown,
-        "shutdown_jarvis": _handle_shutdown,
-    }
-
-    async def _execute_tool(self, fc) -> types.FunctionResponse:
-        name = fc.name
-        args = dict(fc.args or {})
-
-        print(f"[JARVIS] 🔧 {name}  {args}")
-        self.set_app_state("THINKING")
-
-        if name == "save_memory":
-            category = args.get("category", "notes")
-            key      = args.get("key", "")
-            value    = args.get("value", "")
-            if key and value:
-                update_memory({category: {key: {"value": value}}})
-                print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
-            if not self.ui.muted:
-                self.set_app_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": "ok", "silent": True}
-            )
-
-        loop   = asyncio.get_event_loop()
-        result = "Done."
-
+    async def _execute_tool(self, fc):
+        req = None
+        session = self.session
         try:
-            handler = self.TOOL_REGISTRY.get(name)
-            if handler:
-                result = await handler(self, args, loop)
-            else:
-                result = f"Unknown tool: {name}"
-
-        except Exception as e:
-            result = f"Tool '{name}' failed: {e}"
-            traceback.print_exc()
-            self.speak_error(name, e)
-
-        if not self.ui.muted:
-            self.set_app_state("LISTENING")
-
-        print(f"[ULTRON] 📤 {name} → {str(result)[:80]}")
-        return types.FunctionResponse(
-            id=fc.id, name=name,
-            response={"result": result}
-        )
+            if session is None:
+                raise Denied("No active desktop session.")
+            args = dict(fc.args or {})
+            req = self.policy.prepare(fc.name, args, self.workspace)
+            if self.policy.needs_review(req):
+                preview = ("Gemini requests " + req.operation + "\n" + OPERATIONS[req.operation].description
+                           + "\nExact arguments\n" + json.dumps(args, ensure_ascii=True, indent=2))
+                if req.resource and req.operation == "save_memory":
+                    preview += "\nPrevious value\n" + json.dumps(self.workspace.read("memory", args["name"]).decode())
+                if req.resource:
+                    preview += "\nFile SHA-256 " + req.resource
+                if not await self.ui.review(preview, req):
+                    audit("cancelled", "hud", req.operation, OPERATIONS[req.operation].risk, req.id)
+                    raise Denied()
+            if session is not self.session:
+                raise Denied("Desktop session changed.")
+            async with asyncio.timeout(OPERATIONS[req.operation].timeout):
+                result = await asyncio.to_thread(self.policy.execute, req, args, self.workspace)
+        except TimeoutError:
+            result = "Action timed out. Check the desktop before retrying an OS handoff."
+        except Denied as denial:
+            result = "Action denied: " + str(denial)
+        except (PermissionError, ValueError):
+            result = "Action denied, cancelled, or expired."
+        except Exception:
+            result = "Action unavailable."
+        finally:
+            if req:
+                self.policy.discard(req.id)
+        return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result})
 
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
-            await self.session.send_realtime_input(media=msg)
+            if not self.ui.muted and not self.policy.stopped.is_set():
+                await self.session.send_realtime_input(media=msg)
 
     async def _listen_audio(self):
-        print("[ULTRON] 🎤 Mic started")
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
-        def callback(indata, frames, time_info, status):
-            with self._speaking_lock:
-                ultron_speaking = self._is_speaking
-            if not ultron_speaking and not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
-                loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
-                )
+        def enqueue(data):
+            if not self.policy.stopped.is_set() and not self.ui.muted and not self.out_queue.full():
+                self.out_queue.put_nowait({"data": data, "mime_type": "audio/pcm;rate=16000"})
 
-        try:
-            with sd.InputStream(
-                samplerate=SEND_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-                callback=callback,
-            ):
-                print("[ULTRON] 🎤 Mic stream open")
-                while True:
-                    await asyncio.sleep(0.02)
-        except Exception as e:
-            print(f"[ULTRON] ❌ Mic: {e}")
-            raise
+        def callback(indata, frames, timing, status):
+            if not self._is_speaking and not self.ui.muted and not self.policy.stopped.is_set():
+                loop.call_soon_threadsafe(enqueue, bytes(indata))
+
+        while True:
+            if self.ui.muted:
+                await asyncio.sleep(.1)
+                continue
+            with sd.RawInputStream(samplerate=SEND_SAMPLE_RATE, channels=CHANNELS, dtype="int16",
+                                   blocksize=CHUNK_SIZE, callback=callback):
+                while not self.ui.muted:
+                    await asyncio.sleep(.05)
 
     async def _receive_audio(self):
         print("[ULTRON] 👂 Recv started")
@@ -573,69 +491,25 @@ class UltronLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
-                                self.ui.write_log(f"You: {full_in}")
-                                if self._dashboard:
-                                    asyncio.create_task(self._dashboard.broadcast({
-                                        "type": "log", "speaker": "user",
-                                        "text": full_in,
-                                        "ts": datetime.now().isoformat(),
-                                    }))
+                                self.ui.show_content("YOU", full_in)
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
                             if full_out:
-                                self.ui.write_log(f"{self._asst_name}: {full_out}")
-                                if self._dashboard:
-                                    asyncio.create_task(self._dashboard.broadcast({
-                                        "type": "log", "speaker": "jarvis",
-                                        "text": full_out,
-                                        "ts": datetime.now().isoformat(),
-                                    }))
+                                self.ui.show_content(self._asst_name, full_out)
                             out_buf = []
-
-                            # Vision injection: model finished tool-response turn → now send the image
-                            if self._pending_vision and self.session:
-                                import base64 as _b64
-                                img_b, mime_t, question, angle = self._pending_vision
-                                self._pending_vision = None
-                                b64 = _b64.b64encode(img_b).decode("ascii")
-                                print(f"[Vision] 📤 {len(img_b):,} bytes (angle={angle}) → main session")
-                                await self.session.send_client_content(
-                                    turns={"parts": [
-                                        {"inline_data": {"mime_type": mime_t, "data": b64}},
-                                        {"text": question},
-                                    ]},
-                                    turn_complete=True,
-                                )
-                                # Mark next turn_complete behaviour depending on angle
-                                if self._vision_cam_active:
-                                    # Camera: keep busy until JARVIS finishes speaking the answer
-                                    self._vision_cam_active    = False
-                                    self._vision_close_pending = True
-                                else:
-                                    # Screen-only: no camera to close; release busy flag now
-                                    self._vision_busy = False
-                            elif self._vision_close_pending:
-                                # This turn_complete IS the vision answer — close camera + release busy flag
-                                self._vision_close_pending = False
-                                self._vision_busy = False
-                                async def _cam_close():
-                                    await asyncio.sleep(2.0)
-                                    self.ui.stop_camera_stream()
-                                asyncio.create_task(_cam_close())
 
                     if response.tool_call:
                         fn_responses = []
                         for fc in response.tool_call.function_calls:
-                            print(f"[ULTRON] 📞 {fc.name}")
                             fr = await self._execute_tool(fc)
                             fn_responses.append(fr)
                         await self.session.send_tool_response(
                             function_responses=fn_responses
                         )
         except Exception as e:
-            print(f"[ULTRON] ❌ Recv: {e}")
-            traceback.print_exc()
+            print(f"[ULTRON] Operation failed ({type(e).__name__})")
+            # Provider exception text can contain private data.
             raise
 
     async def _play_audio(self):
@@ -671,7 +545,7 @@ class UltronLive:
                 except (RuntimeError, asyncio.CancelledError):
                     break   # executor shutting down — exit cleanly
         except Exception as e:
-            print(f"[ULTRON] ❌ Play: {e}")
+            print(f"[ULTRON] Operation failed ({type(e).__name__})")
             raise
         finally:
             self.set_speaking(False)
@@ -704,7 +578,7 @@ class UltronLive:
         lang_clause = f" Respond in {lang}." if lang else ""
         name_clause = f" Address the user as {name}." if name else ""
         p1 = (
-            f"Greet the user, mention it is {time_str}, state that systems and HUD HUNNY are fully operational, "
+            f"Greet the user, mention it is {time_str}, "
             f"and ask how you can assist today. One or two short sentences only. Do not call any tools.{lang_clause}{name_clause}"
         )
 
@@ -721,55 +595,18 @@ class UltronLive:
     # ── System monitor ──────────────────────────────────────────────────────────
 
     async def _run_system_monitor(self) -> None:
-        """Background task: emergency siren & auto-close background apps monitor."""
-        emergency_active = False
         while True:
-            await asyncio.sleep(2.0)
-            status = await asyncio.to_thread(self._sys_monitor.check_emergency)
-            is_90 = status.get("is_emergency_90", False)
-            is_95 = status.get("is_overload_95", False)
-            closed = status.get("closed", [])
-            cpu = status.get("cpu", 0)
-            ram = status.get("ram", 0)
-
-            if is_90 and not emergency_active:
-                emergency_active = True
-                self.ui.set_state("EMERGENCY")
-                self.ui.write_log(f"SYS_ALERT: EMERGENCY SYSTEM OVERLOAD DETECTED (CPU: {cpu}%, RAM: {ram}%)! Red alert active.")
-                if self.session:
-                    try:
-                        await self.session.send_client_content(
-                            turns={"parts": [{"text": f"[SYSTEM_ALERT] Emergency system overload! CPU/RAM at {max(cpu, ram)}%. State that red alert emergency siren is active."}]},
-                            turn_complete=True,
-                        )
-                    except Exception:
-                        pass
-
-            elif not is_90 and emergency_active:
-                emergency_active = False
-                self.ui.set_state("LISTENING" if not self.ui.muted else "MUTED")
-                self.ui.write_log("SYS: System usage normalized (<85%). Emergency alert deactivated.")
-
-            if closed and self.session:
-                app_names = ", ".join(closed).replace(".exe", "")
-                self.ui.write_log(f"SYS_ALERT: 95%+ OVERLOAD — Auto-terminated heavy background apps: {app_names}.")
-                try:
-                    await self.session.send_client_content(
-                        turns={"parts": [{"text": f"[SYSTEM_ALERT] Critical system overload (>95%). Automatically terminated heavy background applications ({app_names}) to safeguard hardware. Inform user in 1 brief sentence."}]},
-                        turn_complete=True,
-                    )
-                except Exception:
-                    pass
-
-            alert = await asyncio.to_thread(self._sys_monitor.check)
-            if alert and self.session and not is_90:
-                try:
-                    await self.session.send_client_content(
-                        turns={"parts": [{"text": alert}]},
-                        turn_complete=True,
-                    )
-                except Exception as e:
-                    print(f"[Monitor] ⚠️ Could not send alert: {e}")
+            await asyncio.sleep(2)
+            try:
+                alert = await asyncio.to_thread(self._sys_monitor.check)
+            except (OSError, RuntimeError):
+                continue
+            metrics = self._sys_monitor.metrics
+            self.ui._win._metrics_sig.emit(metrics)
+            if self._dashboard:
+                await self._dashboard.broadcast(metrics)
+            if alert:
+                self.ui.write_log(alert)
 
     # ── Proactive mode ──────────────────────────────────────────────────────────
 
@@ -804,105 +641,34 @@ class UltronLive:
                 )
                 self.ui.write_log("SYS: Proactive check-in.")
             except Exception as e:
-                print(f"[Proactive] ⚠️ {e}")
-
-    # ── Phone audio relay ────────────────────────────────────────────────────────
-
-    async def _relay_phone_audio(self) -> None:
-        """Forward phone mic PCM chunks from dashboard queue into the Gemini Live session."""
-        q = self._dashboard._phone_audio_queue
-        while True:
-            try:
-                chunk = await asyncio.wait_for(q.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                # No audio for 1 s → phone mic inactive, give PC mic back
-                self._phone_active = False
-                continue
-            self._phone_active = True   # phone is streaming — silence PC mic
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if not speaking and not self.ui.muted:
-                try:
-                    self.out_queue.put_nowait(chunk)
-                except asyncio.QueueFull:
-                    pass
-
-    def _on_phone_connected(self) -> None:
-        self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
-        self.ui.notify_phone_connected()
-
-    # ── dashboard command relay ─────────────────────────────────────────────
-
-    async def _process_dashboard_commands(self) -> None:
-        import base64
-        while True:
-            try:
-                item = await asyncio.wait_for(
-                    self._dashboard._command_queue.get(), timeout=0.02
-                )
-                if not item:
-                    continue
-                for _ in range(80):
-                    if self.session:
-                        break
-                    await asyncio.sleep(0.05)
-                if self.session:
-                    if isinstance(item, dict) and item.get("type") == "image":
-                        b64_str = item.get("data", "")
-                        mime = item.get("mime", "image/jpeg")
-                        img_bytes = base64.b64decode(b64_str)
-                        self.ui.write_log("SYS: Image received. ULTRON analyzing image...")
-                        await self.session.send_realtime_input(media={"data": img_bytes, "mime_type": mime})
-                        await self.session.send_client_content(
-                            turns={"parts": [{"text": "Please analyze this attached image in full detail, describe every visual element, and explain what it represents."}]},
-                            turn_complete=True,
-                        )
-                    else:
-                        text = str(item).strip()
-                        if text:
-                            if text in ("/toggle_mic", "toggle_mic", "mute", "unmute"):
-                                if text == "mute":
-                                    self.ui.muted = True
-                                elif text == "unmute":
-                                    self.ui.muted = False
-                                else:
-                                    self.ui.muted = not self.ui.muted
-                                new_state = "MUTED" if self.ui.muted else "LISTENING"
-                                self.set_app_state(new_state)
-                                self.ui.write_log(f"SYS: Microphone {'MUTED (OFF)' if self.ui.muted else 'UNMUTED (ON)'}.")
-                                continue
-                            await self.session.send_client_content(
-                                turns={"parts": [{"text": text}]},
-                                turn_complete=True,
-                            )
-                            self.ui.write_log(f"[Web]: {text}")
-                else:
-                    print(f"[Dashboard] Dropped item (no session)")
-            except asyncio.TimeoutError:
-                pass
-            except Exception as e:
-                print(f"[Dashboard] Command error: {e}")
-                await asyncio.sleep(0.1)
-
-    # ── main loop ───────────────────────────────────────────────────────────
+                print(f"[ULTRON] Operation failed ({type(e).__name__})")
 
     async def run(self):
-        self._loop = asyncio.get_event_loop()
-
-        # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
+        self._loop = asyncio.get_running_loop()
+        self._main_task = asyncio.current_task()
+        self._network_lock = asyncio.Lock()
         try:
-            from dashboard.server import DashboardServer, PORT
-            import webbrowser
-            self._dashboard = DashboardServer()
-            self._dashboard.set_connect_callback(self._on_phone_connected)
-            asyncio.create_task(self._dashboard.serve())
-            asyncio.create_task(self._process_dashboard_commands())
-            # webbrowser.open(f"http://127.0.0.1:{PORT}")
-        except Exception as e:
-            print(f"[Dashboard] Disabled: {e}")
-            self._dashboard = None
+            try:
+                async with self._network_lock:
+                    await self._switch_dashboard()
+            except Exception:
+                self.ui.write_log("Dashboard unavailable. Check the network controls.")
+            await self._live_loop()
+        finally:
+            self.policy.stop()
+            if self._dashboard:
+                await self._dashboard.revoke()
+                if self._dashboard.server:
+                    self._dashboard.server.should_exit = True
+            if self._server_task:
+                await asyncio.gather(self._server_task, return_exceptions=True)
+            self._loop = None
+            if self.workspace:
+                self.workspace.close()
 
-        while True:
+    async def _live_loop(self):
+        while not self.policy.stopped.is_set():
+            client = None
             try:
                 print("[ULTRON] Connecting...")
                 self.set_app_state("THINKING")
@@ -924,15 +690,10 @@ class UltronLive:
                     self._turn_done_event = asyncio.Event()
 
                     # Reset transient state that must not carry over from a previous session
-                    self._pending_vision       = None
-                    self._vision_cam_active    = False  
-                    self._vision_close_pending = False
-                    self._vision_busy          = False
-                    self._vision_last_time     = 0.0
                     self._interrupted          = False
 
                     print("[ULTRON] Connected.")
-                    self.set_app_state("LISTENING")
+                    self.set_app_state("MUTED" if self.ui.muted else "LISTENING")
                     self.ui.write_log("SYS: ULTRON online.")
 
                     if self._dashboard:
@@ -944,8 +705,6 @@ class UltronLive:
                     tg.create_task(self._play_audio())
                     tg.create_task(self._run_system_monitor())
                     tg.create_task(self._run_proactive_mode())
-                    if self._dashboard:
-                        tg.create_task(self._relay_phone_audio())
 
                     # Wake Word or Morning briefing — fires once per process launch
                     if not self._briefing_sent:
@@ -962,19 +721,21 @@ class UltronLive:
                 raise
             except SystemExit:
                 raise
-            except BaseException as e:
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
                 # Catches both Exception and BaseExceptionGroup (Python 3.11+
                 # TaskGroup raises BaseExceptionGroup when tasks are cancelled
                 # externally, which `except Exception` would miss, letting the
                 # exception escape the while-loop and causing asyncio.run() to
                 # start shutdown — resulting in "executor after shutdown" errors).
-                err_str = str(e)
-                print(f"[JARVIS] Error ({type(e).__name__}): {e}")
-                traceback.print_exc()
+                err_str = " ".join(str(leaf) + type(leaf).__name__ for leaf in exception_leaves(e))
+                print(f"[ULTRON] Connection failed ({type(e).__name__})")
+                # Provider exception text can contain private data.
 
                 # Invalid / missing / broken API key — stop hammering the API, prompt re-configuration
                 if (
-                    isinstance(e, ApiKeyMissing)
+                    any(isinstance(leaf, ApiKeyMissing) for leaf in exception_leaves(e))
                     or "API key not valid" in err_str
                     or "1007" in err_str
                 ):
@@ -984,7 +745,7 @@ class UltronLive:
                     while not self.ui._win._ready:
                         await asyncio.sleep(1)
                     print("[JARVIS] New API key saved — reconnecting...")
-                    _conn_backoff = 3
+                    self._conn_backoff = 3
                     continue
 
                 # Network / timeout errors — log clearly and back off
@@ -1003,6 +764,9 @@ class UltronLive:
                     self._conn_backoff = 3
             finally:
                 self.session = None
+                self.policy.invalidate_requests()
+                if client:
+                    await client.aio.aclose()
 
             self.set_speaking(False)
             self.set_app_state("SLEEPING")
@@ -1023,6 +787,12 @@ _single_instance_sock = None
 
 def _ensure_single_instance():
     global _single_instance_sock
+    if sys.platform == "win32":
+        from core.instance import acquire
+        _single_instance_sock = acquire()
+        if _single_instance_sock is None:
+            raise SystemExit("ULTRON already running.")
+        return
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 39152))
@@ -1035,16 +805,22 @@ def main():
     _ensure_single_instance()
     ui = UltronUI("face.png")
 
+    ultron = UltronLive(ui)
+
     def runner():
         ui.wait_for_api_key()
-        ultron = UltronLive(ui)
+        if ultron.policy.stopped.is_set():
+            return
         try:
             asyncio.run(ultron.run())
-        except KeyboardInterrupt:
-            print("\n🔴 Shutting down...")
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            pass
 
-    threading.Thread(target=runner, daemon=True).start()
+    ui._app.aboutToQuit.connect(ultron.emergency_stop)
+    worker = threading.Thread(target=runner, daemon=True)
+    worker.start()
     ui.root.mainloop()
+    worker.join(timeout=4)
 
 if __name__ == "__main__":
     main()

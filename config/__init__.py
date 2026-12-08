@@ -10,19 +10,7 @@ def _platform_os() -> str:
         platform.system(), "linux"
     )
 
-_cache = None
-
-def get_config() -> dict:
-    global _cache
-    if _cache is not None:
-        return _cache.copy()
-    try:
-        with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
-            _cache = json.load(f)
-            return _cache.copy()
-    except Exception:
-        _cache = {}
-        return {}
+from memory.config_manager import load_api_keys as get_config
 
 def get_os() -> str:
     """Returns: 'windows' | 'mac' | 'linux'"""

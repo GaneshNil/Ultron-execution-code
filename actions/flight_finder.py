@@ -1,3 +1,7 @@
+
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
 #flight_finder.py
 from utils.env import get_api_key, get_base_dir, is_mac, is_windows
 import json
