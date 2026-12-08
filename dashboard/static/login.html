@@ -144,81 +144,9 @@
              placeholder="· · · · · ·">
     </div>
     <div class="err" id="err"></div>
-    <button class="btn" onclick="doLogin()">CONNECT</button>
-    <p class="voice-note">
-      🎤 <strong style="color:var(--text)">Voice commands:</strong> open
-      <code>chrome://flags</code> on your phone, search
-      <code>Insecure origins treated as secure</code>, add your ULTRON URL, tap Relaunch.
-    </p>
+    <button class="btn" data-action="doLogin">CONNECT</button>
+    <p class="voice-note">Pairing codes expire after 90 seconds. Use the certificate verified on your desktop for phone access.</p>
   </div>
-
-  <script>
-    // Try auto-reconnect with stored device token (set on first QR login)
-    (async function() {
-      const devTok = localStorage.getItem('ultron_device_token');
-      if (!devTok) return;
-      document.getElementById('reconnecting').style.display = 'block';
-      try {
-        const r = await fetch('/api/device-login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ device_token: devTok }),
-        });
-        const d = await r.json();
-        if (d.ok && d.token) {
-          sessionStorage.setItem('ultron_key', d.key);
-          sessionStorage.setItem('ultron_token', d.token);
-          location.replace('/');
-          return;
-        }
-      } catch (_) {}
-      // Device token rejected (server restarted) — clear it and show normal form
-      localStorage.removeItem('ultron_device_token');
-      document.getElementById('reconnecting').style.display = 'none';
-    })();
-
-    const inp = document.getElementById('key');
-    inp.focus();
-
-    inp.addEventListener('input', () => {
-      inp.value = inp.value.toUpperCase().replace(/[^A-Z2-9]/g, '');
-      if (inp.value.length === 6) doLogin();
-    });
-    inp.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
-
-    async function doLogin() {
-      const key = inp.value.trim();
-      if (key.length < 6) { shake(); return; }
-      let data;
-      try {
-        const r = await fetch('/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: key })
-        });
-        data = await r.json();
-      } catch (e) {
-        document.getElementById('err').textContent = 'Connection error';
-        shake(); return;
-      }
-      if (data.ok && data.token) {
-        sessionStorage.setItem('ultron_key', key);
-        sessionStorage.setItem('ultron_token', data.token);
-        location.href = '/';
-      } else {
-        inp.value = '';
-        inp.focus();
-        document.getElementById('err').textContent = 'Invalid or expired key';
-        shake();
-      }
-    }
-
-    function shake() {
-      const c = document.getElementById('card');
-      c.classList.remove('shake');
-      void c.offsetWidth;
-      c.classList.add('shake');
-    }
-  </script>
+  <script src="login.js"></script>
 </body>
 </html>

@@ -4,6 +4,10 @@ Speech-to-Text engines for HUNNY.
 Whisper  – offline transcription via faster-whisper (VAD-buffered)
 Vosk     – offline streaming transcription (lighter)
 """
+
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
 import json
 import numpy as np
 

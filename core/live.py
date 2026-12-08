@@ -1,0 +1,400 @@
+"""Desktop orchestration. All Live, audio and dashboard tasks belong to one event loop."""
+import asyncio
+import re
+import threading
+import time
+from concurrent.futures import Future
+
+from actions.proactive import ProactiveEngine
+from actions.system_monitor import SystemMonitor
+from core.audio import DEVICE_ERRORS, SessionAudio
+from core.conversation import clean_transcript, phone_conversation, send_text
+from core.desktop_context import desktop_instruction, startup_greeting
+from core.desktop_services import DesktopServices
+from core.instance import desktop_microphone_available
+from core.live_provider import (
+    GeminiLiveProvider,
+    LiveProtocolError,
+    LiveProvider,
+    classify_failure,
+)
+from core.policy import Policy, audit
+from core.settings import load_desktop_settings
+from core.tool_declarations import declarations
+from core.tool_dispatch import ToolReply, dispatch_tool
+from memory.contracts import LocalMemory, MemoryReader
+
+_CALL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
+_MAX_TOOL_IDS = 4096
+_MAX_RETRIES = 5
+
+
+class UltronLive:
+    def __init__(self, ui, *, workspace=None, provider: LiveProvider | None = None,
+                 memory: MemoryReader | None = None, settings=load_desktop_settings,
+                 audio_device=None, wake_word=False):
+        self.ui = ui
+        self.workspace = workspace
+        self.policy = Policy(hud=ui.authority)
+        self._provider = provider if provider is not None else GeminiLiveProvider()
+        self._memory = memory if memory is not None else LocalMemory()
+        self._settings = settings
+        self._audio_device = audio_device
+        self._wake_word = wake_word
+        self._services = DesktopServices(self.policy, workspace, review=ui.review,
+                                         conversation=self._remote_conversation, authority=ui.authority)
+        self._loop = None
+        self._main_task = None
+        self._start_lock = threading.Lock()
+        self._submissions = set()
+        self._conn_backoff = 3
+        self._retries = 0
+        self._retry_now = asyncio.Event()
+        self._waiting_retry = False
+        self._issued_tool_ids = set()
+        self._briefing_sent = False
+        self._sys_monitor = SystemMonitor()
+        self._proactive = ProactiveEngine()
+        self._last_user_speech = time.monotonic()
+        self._asst_name = "ULTRON"
+        self._audio = None
+        self.session = None
+        ui.attach_runtime(self, self._on_text_command, self.interrupt)
+
+    def submit(self, operation, *args, **kwargs) -> Future:
+        """Bridge native UI actions to the owning loop and include them in shutdown."""
+        async def owned():
+            task = asyncio.current_task()
+            self._submissions.add(task)
+            try:
+                if self.policy.stopped.is_set():
+                    raise RuntimeError("Engine stopped.")
+                return await operation(*args, **kwargs)
+            finally:
+                self._submissions.discard(task)
+
+        with self._start_lock:
+            loop = self._loop
+            if loop is None or self.policy.stopped.is_set():
+                raise RuntimeError("Engine unavailable.")
+            future = owned()
+            try:
+                return asyncio.run_coroutine_threadsafe(future, loop)
+            except RuntimeError:
+                future.close()
+                raise
+
+    def _on_text_command(self, text):
+        if isinstance(text, str) and 0 < len(text.strip()) <= 2000:
+            session = self.session
+            if not session and not self.policy.stopped.is_set():
+                self.ui.write_log("SYS: Connect Gemini before sending a command.")
+            if session:
+                try:
+                    self.submit(self._send_bound_text, session, text)
+                except RuntimeError:
+                    pass
+
+    async def _send_bound_text(self, session, text):
+        if session is self.session and not self.policy.stopped.is_set():
+            try:
+                async with asyncio.timeout(5):
+                    await send_text(session, text)
+            except Exception:
+                audit("failed", "hud", "desktop_text", 0)
+                self.ui.write_log("ERR: Command delivery failed. Check connection status.")
+
+    def set_app_state(self, state):
+        if not self.policy.stopped.is_set():
+            self.ui.set_state(state)
+            try:
+                self.submit(self._services.broadcast, {"type": "state", "state": state})
+            except RuntimeError:
+                pass
+
+    async def share_frame(self, session, data, authority=None):
+        self.policy.require_hud(authority)
+        if (session is None or session is not self.session or type(data) is not bytes
+                or not 0 < len(data) <= 2 * 1024 * 1024):
+            self.ui.write_log("ERR: Capture unavailable. Connect Gemini and review a new frame.")
+            return
+        try:
+            async with asyncio.timeout(5):
+                await session.send_realtime_input(media={"mime_type": "image/jpeg", "data": data})
+                if session is self.session and not self.policy.stopped.is_set():
+                    await send_text(session, "Describe the single frame I chose to share.")
+            audit("shared", "hud", "capture", 3)
+        except Exception:
+            audit("failed", "hud", "capture", 3)
+            self.ui.write_log("Capture delivery failed.")
+
+    async def _remote_conversation(self, next_item, reply):
+        await phone_conversation(self._provider, next_item, reply)
+
+    async def manage(self, action, *args, authority=None):
+        if action == "reconnect":
+            self.policy.require_hud(authority)
+            if self._waiting_retry:
+                self._retry_now.set()
+                return "Gemini reconnect requested."
+            return "Gemini is connected or already connecting."
+        return await self._services.manage(action, *args, authority=authority)
+
+    async def _execute_tool(self, call):
+        return await dispatch_tool(call, policy=self.policy, workspace=self.workspace,
+                                   review=self.ui.review, session=lambda: self.session)
+
+    async def _dispatch_live_call(self, call):
+        ident, name = getattr(call, "id", None), getattr(call, "name", None)
+        if (not isinstance(ident, str) or not 0 < len(ident) <= 160 or not ident.isprintable()
+                or not isinstance(name, str) or not _CALL_NAME.fullmatch(name)):
+            raise LiveProtocolError("Tool call identity unavailable.")
+        if ident in self._issued_tool_ids or len(self._issued_tool_ids) >= _MAX_TOOL_IDS:
+            duplicate = ident in self._issued_tool_ids
+            audit("duplicate" if duplicate else "limit", "provider", "tool_event", 2)
+            return ToolReply(ident, name, {
+                "result": "Tool event was already handled." if duplicate else "Tool event limit reached. Restart ULTRON.",
+                "status": "error", "code": "duplicate" if duplicate else "limit", "retryable": False,
+            })
+        self._issued_tool_ids.add(ident)
+        return await self._execute_tool(call)
+
+    def microphone_changed(self):
+        if self._audio:
+            try:
+                self.submit(self._refresh_mic, self._audio)
+            except RuntimeError:
+                pass
+
+    async def _refresh_mic(self, audio):
+        if audio is self._audio:
+            audio.microphone_changed()
+
+    async def _play_or_text(self, audio):
+        try:
+            await audio.play()
+        except DEVICE_ERRORS:
+            audio.disable_playback()
+            audit("unavailable", "desktop", "audio_output", 0)
+            self.ui.write_log("ERR: Audio playback unavailable. Text remains available. Reconnect to retry playback.")
+
+    def interrupt(self):
+        audio = self._audio
+        if audio:
+            try:
+                self.submit(self._interrupt_session, audio)
+            except RuntimeError:
+                pass
+
+    async def _interrupt_session(self, audio):
+        if audio is self._audio:
+            audio.interrupt()
+            self.ui.write_log("SYS: Interrupted — listening...")
+
+    def emergency_stop(self):
+        if self.policy.stopped.is_set():
+            return
+        self.policy.stop()
+        self.ui.muted = True
+        with self._start_lock:
+            if self._loop and self._main_task:
+                self._loop.call_soon_threadsafe(self._main_task.cancel)
+        self.ui.set_state("STOPPED")
+
+    async def _receive_desktop(self, session, audio):
+        output, user = "", ""
+        while True:
+            seen = False
+            async for message in session.receive():
+                seen = True
+                if getattr(message, "go_away", None) is not None:
+                    raise ConnectionError("Live session is ending.")
+                content = message.server_content
+                if content and getattr(content, "interrupted", False):
+                    audio.interrupt()
+                    output = ""
+                elif message.data:
+                    audio.add_playback(message.data)
+                if content:
+                    if content.output_transcription and content.output_transcription.text:
+                        output = (output + content.output_transcription.text)[:8000]
+                    if content.input_transcription and content.input_transcription.text:
+                        user = (user + content.input_transcription.text)[:8000]
+                        self._last_user_speech = time.monotonic()
+                        self.set_app_state("THINKING")
+                    if content.turn_complete:
+                        if not audio.interrupted:
+                            for speaker, text in (("YOU", user), (self._asst_name, output)):
+                                if cleaned := clean_transcript(text):
+                                    self.ui.show_content(speaker, cleaned)
+                        audio.finish_turn()
+                        output, user = "", ""
+                if message.tool_call:
+                    calls = message.tool_call.function_calls or ()
+                    if len(calls) > 16:
+                        raise LiveProtocolError("Tool call batch exceeds the limit.")
+                    if calls:
+                        audio.pause_input(True)
+                        try:
+                            replies = [await self._dispatch_live_call(call) for call in calls]
+                            if not self.policy.stopped.is_set() and session is self.session:
+                                async with asyncio.timeout(10):
+                                    await session.send_tool_response(function_responses=replies)
+                        finally:
+                            audio.pause_input(False)
+            if not seen:
+                raise ConnectionError("Desktop Live stream ended.")
+
+    async def _run_system_monitor(self):
+        while True:
+            await asyncio.sleep(2)
+            try:
+                alert = await asyncio.to_thread(self._sys_monitor.check)
+            except (OSError, RuntimeError):
+                audit("failed", "background", "monitor", 0)
+                continue
+            metrics = self._sys_monitor.metrics
+            self.ui.set_metrics(metrics)
+            await self._services.broadcast(metrics)
+            if alert:
+                self.ui.write_log(alert)
+
+    async def _run_proactive_mode(self, session, audio):
+        while True:
+            await asyncio.sleep(60)
+            if audio.speaking or not self._proactive.should_trigger(self._last_user_speech):
+                continue
+            self._proactive.mark_triggered()
+            try:
+                memory = await asyncio.to_thread(self._memory.snapshot)
+                await send_text(session, self._proactive.build_prompt(memory))
+                self.ui.write_log("SYS: Proactive check-in.")
+            except Exception:
+                audit("failed", "background", "proactive", 0)
+
+    async def _startup_greeting(self, session):
+        await asyncio.sleep(.3)
+        memory = await asyncio.to_thread(self._memory.snapshot)
+        await send_text(session, startup_greeting(memory))
+        self.ui.write_log("SYS: Startup briefing greeting sent.")
+
+    def _build_config(self):
+        settings = self._settings()
+        notes = self.workspace.snapshot("memory") if self.workspace else ()
+        return settings, desktop_instruction(settings, self._memory.snapshot(), notes)
+
+    async def _desktop_session(self):
+        settings, instructions = await asyncio.to_thread(self._build_config)
+        self._asst_name = settings.assistant_name
+        audio = SessionAudio(muted=lambda: self.ui.muted, stopped=self.policy.stopped.is_set,
+                             state=self.set_app_state, device=self._audio_device,
+                             notice=self.ui.write_log, input_status=self.ui.set_input_status,
+                             capture_available=desktop_microphone_available)
+        started = None
+        try:
+            async with self._provider.desktop(instructions, declarations(self.policy.operations)) as session:
+                self.session, self._audio = session, audio
+                started = time.monotonic()
+                self.set_app_state("MUTED" if self.ui.muted else "LISTENING")
+                self.ui.write_log("SYS: ULTRON online.")
+                await self._services.broadcast({"type": "status", "state": "active"})
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(audio.send(session))
+                    group.create_task(audio.listen())
+                    group.create_task(self._play_or_text(audio))
+                    group.create_task(self._receive_desktop(session, audio))
+                    group.create_task(self._run_proactive_mode(session, audio))
+                    if not self._briefing_sent:
+                        self._briefing_sent = True
+                        if self._wake_word:
+                            group.create_task(send_text(session, "wake up ultron"))
+                        elif settings.briefing:
+                            group.create_task(self._startup_greeting(session))
+        finally:
+            if started is not None and time.monotonic() - started >= 30:
+                self._conn_backoff = 3
+                self._retries = 0
+            self.session, self._audio = None, None
+            self.policy.invalidate_requests()
+
+    async def _wait_to_retry(self, delay):
+        self._retry_now.clear()
+        self._waiting_retry = True
+        try:
+            async with asyncio.timeout(delay):
+                await self._retry_now.wait()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            self._waiting_retry = False
+
+    async def _live_loop(self):
+        while not self.policy.stopped.is_set():
+            self.set_app_state("THINKING")
+            audit("connecting", "desktop", "gemini_live", 0)
+            kind = "connection"
+            try:
+                await self._desktop_session()
+            except Exception as error:
+                kind = classify_failure(error)
+                audit(kind, "desktop", "gemini_live", 0)
+                if kind == "credential":
+                    self.ui.write_log("ERR: API key missing or invalid. Re-enter your key on the desktop.")
+                    self.set_app_state("SLEEPING")
+                    self.ui.prompt_reconfig()
+                    while not self.ui.ready and not self.policy.stopped.is_set():
+                        await asyncio.sleep(.1)
+                    self._conn_backoff = 3
+                    self._retries = 0
+                    continue
+            if self.policy.stopped.is_set():
+                return
+            self.set_app_state("SLEEPING")
+            if kind == "model":
+                self.ui.write_log("ERR: Gemini Live model unavailable. Check ULTRON_GEMINI_MODEL and restart or use Reconnect.")
+                delay = None
+            elif self._retries >= _MAX_RETRIES:
+                self.ui.write_log("NET: Automatic retries paused. Use Reconnect in the desktop toolbar.")
+                delay = None
+            else:
+                self._retries += 1
+                delay = max(15, self._conn_backoff) if kind == "rate_limit" else self._conn_backoff
+                prefix = "Gemini rate limited this connection" if kind == "rate_limit" else "Gemini session interrupted"
+                self.ui.write_log(f"NET: {prefix}. Reconnecting in {delay}s.")
+            if await self._wait_to_retry(delay):
+                self._conn_backoff = 3
+                self._retries = 0
+            else:
+                self._conn_backoff = min(delay * 2, 60)
+
+    async def run(self):
+        with self._start_lock:
+            if self._main_task or self.policy.stopped.is_set():
+                return
+            self._loop = asyncio.get_running_loop()
+            self._main_task = asyncio.current_task()
+        try:
+            try:
+                await self._services.switch()
+            except Exception:
+                audit("failed", "desktop", "dashboard_start", 0)
+                self.ui.write_log("Dashboard unavailable. Check the network controls.")
+            async with asyncio.TaskGroup() as group:
+                monitor = group.create_task(self._run_system_monitor())
+                try:
+                    await self._live_loop()
+                finally:
+                    monitor.cancel()
+        finally:
+            if not self.policy.stopped.is_set():
+                self.policy.stop()
+            with self._start_lock:
+                self._loop = None
+                self._main_task = None
+            pending = tuple(self._submissions)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await self._services.close()
+            audit("stopped", "desktop", "runtime", 0)

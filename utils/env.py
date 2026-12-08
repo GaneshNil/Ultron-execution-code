@@ -1,12 +1,11 @@
-import os
-import sys
-import json
 import platform
-import threading
-from pathlib import Path
+import sys
 from functools import lru_cache
+from pathlib import Path
 
-_config_lock = threading.Lock()
+from memory.config_manager import get_secret, load_api_keys, save_preferences
+
+load_config = load_api_keys
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -26,29 +25,9 @@ def is_mac() -> bool:
 def is_linux() -> bool:
     return get_os() == "Linux"
 
-@lru_cache(maxsize=1)
-def load_config() -> dict:
-    config_path = get_base_dir() / "config" / "api_keys.json"
-    if config_path.exists():
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+def get_api_key(service_name):
+    return get_secret(service_name) or ""
 
-def get_api_key(service_name: str) -> str:
-    config = load_config()
-    return config.get(service_name, "")
 
-def save_config_key(key: str, value) -> None:
-    with _config_lock:
-        config_path = get_base_dir() / "config" / "api_keys.json"
-        config = {}
-        if config_path.exists():
-            with open(config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-        
-        config[key] = value
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=4)
-        
-        load_config.cache_clear()
+def save_config_key(key, value):
+    save_preferences(**{key: value})

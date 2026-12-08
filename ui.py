@@ -1,16 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
-import platform
-import subprocess
 import sys
+import time
+from hashlib import sha256
 from pathlib import Path
-
-if platform.system() == "Windows":
-    _WIN_HIDE: dict = {"creationflags": subprocess.CREATE_NO_WINDOW}
-else:
-    _WIN_HIDE: dict = {}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ULTRON WebEngine Anti-Flicker Environment Configuration
@@ -40,21 +37,45 @@ if "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(_ui_chrome_flags)
 
 try:
+    from PyQt6.QtWebEngineCore import (
+        QWebEngineSettings,
+        QWebEngineUrlRequestInterceptor,
+    )
     from PyQt6.QtWebEngineWidgets import QWebEngineView
-    from PyQt6.QtWebEngineCore import QWebEngineSettings
     _WEBENGINE_OK = True
 except ImportError:
     _WEBENGINE_OK = False
 
 from PyQt6.QtCore import (
-    Qt, QUrl, pyqtSignal, QCoreApplication, QTimer,
+    QCoreApplication,
+    QEventLoop,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QColor, QPalette, QSurfaceFormat,
+    QColor,
+    QPalette,
+    QPixmap,
+    QSurfaceFormat,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QLabel, QMainWindow, QVBoxLayout, QWidget,
-    QDialog, QLineEdit, QPushButton, QHBoxLayout, QMessageBox,
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
 
 _qt_env_initialized = False
@@ -104,42 +125,15 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 BASE_DIR   = _base_dir()
-CONFIG_DIR = BASE_DIR / "config"
-API_FILE   = CONFIG_DIR / "api_keys.json"
-
-
-def _read_full_config() -> dict:
-    """Read api_keys.json config dict. Returns {} on any error."""
-    try:
-        return json.loads(API_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
+from core.settings import load_desktop_settings
+from memory.config_manager import get_gemini_key
+from memory.config_manager import save_api_keys as _write_api_key
 
 _PLACEHOLDER_KEY = "YOUR_GEMINI_API_KEY_HERE"
 
 
-def _needs_api_key() -> bool:
-    """True if the config is missing, broken, or still has the placeholder key."""
-    cfg = _read_full_config()
-    key = str(cfg.get("gemini_api_key", "")).strip()
-    return not key or key == _PLACEHOLDER_KEY
-
-
-def _write_api_key(key: str) -> None:
-    """Safely save the API key — always writes valid JSON, never hand-edited."""
-    cfg = _read_full_config()
-    if not cfg:
-        cfg = {
-            "os_system": "windows",
-            "morning_brief_enabled": True,
-            "assistant_name": "ULTRON",
-            "user_name": "",
-            "ui_color": "#00ff66",
-        }
-    cfg["gemini_api_key"] = key.strip()
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    API_FILE.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+def _needs_api_key():
+    return not get_gemini_key()
 
 
 class ApiKeyDialog(QDialog):
@@ -245,7 +239,10 @@ class UltronWebWindow(QMainWindow):
     _log_sig = pyqtSignal(str)
     _content_sig = pyqtSignal(str, str)
     _reconfig_sig = pyqtSignal()
-    _camera_sig = pyqtSignal(bytes)
+    _review_sig = pyqtSignal(object, object)
+    _metrics_sig = pyqtSignal(dict)
+    _privacy_sig = pyqtSignal(str)
+    _input_sig = pyqtSignal(bool)
 
     def __init__(self, face_path: str = "face.png"):
         super().__init__()
@@ -258,14 +255,18 @@ class UltronWebWindow(QMainWindow):
         self.setPalette(pal)
         self.setAutoFillBackground(True)
 
-        self._muted = False
+        self.authority = object()  # Never exported to the WebEngine page.
+        self.controller = None
+        self._review_open = False
+        self._camera_session = None
+        self._muted = True
+        self._mic_active = False
         self._ready = True
-        self._assistant_name = _read_full_config().get("assistant_name", "ULTRON") or "ULTRON"
+        self._assistant_name = "ULTRON"
         self.on_text_command = None
         self.on_remote_clicked = None
         self.on_interrupt = None
 
-        import time
         self._last_reload_time = 0.0
 
         if _WEBENGINE_OK:
@@ -283,7 +284,7 @@ class UltronWebWindow(QMainWindow):
             settings.setAttribute(QWebEngineSettings.WebAttribute.ScrollAnimatorEnabled, True)
             
             # --- FIX: Allowing CORS and Local Files for HTML WebGL ---
-            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
             settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
 
             self.setCentralWidget(self._web)
@@ -291,7 +292,15 @@ class UltronWebWindow(QMainWindow):
             # --- Pointing to current directory app.html ---
             target_path = BASE_DIR / "dashboard" / "static" / "app.html"
 
-            self._web.setUrl(QUrl.fromLocalFile(str(target_path)))
+            target_url = QUrl.fromLocalFile(str(target_path))
+            class HUDRequests(QWebEngineUrlRequestInterceptor):
+                def interceptRequest(self, info):
+                    if info.requestUrl() not in (target_url, QUrl.fromLocalFile(str(target_path.with_suffix(".js")))):
+                        info.block(True)
+            self._requests = HUDRequests(self)
+            self._web.page().profile().setUrlRequestInterceptor(self._requests)
+            self._web.setAcceptDrops(False)
+            self._web.setUrl(target_url)
         else:
             container = QWidget()
             lbl = QLabel("ULTRON OS — Loading GUI...", container)
@@ -305,12 +314,328 @@ class UltronWebWindow(QMainWindow):
         self._content_sig.connect(self._on_content)
         self._reconfig_sig.connect(self._on_reconfig)
 
-        if _needs_api_key():
+        self._review_sig.connect(self._review_action)
+        self._metrics_sig.connect(lambda m: self._eval_js("window.receiveTelemetry?.(" + json.dumps(m) + ")"))
+        self._security_bar()
+        try:
+            needs_key = _needs_api_key()
+        except Exception:
+            self._ready = False
+            QTimer.singleShot(0, lambda: self._credential_failure())
+            return
+        if needs_key:
             self._ready = False
             QTimer.singleShot(300, lambda: self._on_reconfig(""))
 
+    def _credential_failure(self):
+        QMessageBox.critical(self, "Credential storage unavailable",
+            "Check the original Windows account and the existing preferences file. "
+            "ULTRON stopped before using credentials. See the Phase 1 handover.")
+        QApplication.quit()
+
+    def _security_bar(self):
+        bar = QToolBar("Privacy and permissions", self)
+        bar.setMovable(False)
+        self.addToolBar(bar)
+        self.privacy = QLabel(" PC mic off · Camera off · Screen off ")
+        self._privacy_sig.connect(self.privacy.setText)
+        self._input_sig.connect(self._input_status)
+        bar.addWidget(self.privacy)
+        for label, fn in [("PC mic", self._toggle_mute), ("Share capture", self._capture),
+                          ("Pair device", self._pair), ("Devices", self._devices),
+                          ("Network", self._network), ("Reconnect", self._reconnect), ("Workspace", self._workspace),
+                          ("Permissions", self._permissions), ("Emergency stop", self._stop)]:
+            bar.addAction(label, fn)
+
+    def _call(self, action, *args):
+        if not self.controller or getattr(self, "_managing", False):
+            raise RuntimeError("Engine unavailable.")
+        future = self.controller.submit(self.controller.manage, action, *args, authority=self.authority)
+        self._managing = True
+        wait = QEventLoop(self)
+        timer = QTimer(wait)
+        timer.timeout.connect(lambda: wait.quit() if future.done() else None)
+        deadline = QTimer(wait)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(wait.quit)
+        timer.start(25)
+        deadline.start(7000)
+        try:
+            if not future.done():
+                wait.exec()
+            return future.result(timeout=0)
+        finally:
+            timer.stop()
+            deadline.stop()
+            if not future.done():
+                future.cancel()
+            self._managing = False
+            wait.deleteLater()
+
+    def _notice(self, text):
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.exec()
+
+    def _review_action(self, review, future):
+        text, request = review
+        import concurrent.futures
+        if future.done():
+            return
+        if self._review_open or not self.controller or self.controller.policy.stopped.is_set():
+            future.set_result(False)
+            return
+        self._review_open = True
+        dlg = QDialog(self)
+        dlg.setWindowTitle("ULTRON • Local permission request")
+        layout = QVBoxLayout(dlg)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText(text)
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        def finish(result):
+            self._review_open = False
+            try:
+                if future.done() or not future.set_running_or_notify_cancel():
+                    return
+                allowed = result == QDialog.DialogCode.Accepted and not self.controller.policy.stopped.is_set()
+                if allowed and request is not None:
+                    allowed = self.controller.policy.confirm_from_hud(request, self.authority)
+                future.set_result(allowed)
+            except concurrent.futures.InvalidStateError:
+                pass
+            dlg.deleteLater()
+        dlg.finished.connect(finish)
+        dlg.resize(560, 360)
+        dlg.show()
+        poll = QTimer(dlg)
+        poll.timeout.connect(lambda: dlg.reject() if future.done() else None)
+        poll.start(150)
+        timer = QTimer(dlg)
+        timer.setSingleShot(True)
+        timer.timeout.connect(dlg.reject)
+        timer.start(40000)
+
+    def _permissions(self):
+        if self.controller and not self.controller.policy.stopped.is_set():
+            allow = QMessageBox.question(self, "Desktop permissions",
+                "Allow model requests to launch Calculator or Notepad and change volume without asking each time?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            self.controller.policy.configure_low_risk(allow == QMessageBox.StandardButton.Yes, self.authority)
+
+    def _stop(self):
+        if self.controller:
+            self.controller.emergency_stop()
+        if self._camera_session:
+            self._camera_session[0].stop()
+            self._camera_session = None
+        for dialog in self.findChildren(QDialog):
+            if dialog.isVisible():
+                dialog.reject()
+        self.privacy.setText(" Stopped · Inputs off · Restart to enable ")
+
+    def _pair(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Pair a device for this session")
+        layout = QVBoxLayout(dlg)
+        checks = {}
+        for key, label in [("chat", "Private phone chat with Gemini"), ("microphone", "Phone microphone to Gemini"),
+                           ("files", "Receive and share workspace files")]:
+            checks[key] = QCheckBox(label)
+            layout.addWidget(checks[key])
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if not dlg.exec():
+            return
+        try:
+            url, pin = self._call("pair", ["status"] + [k for k, box in checks.items() if box.isChecked()])
+        except Exception:
+            return self._notice("Pairing unavailable. Check the dashboard network setting.")
+        view = QDialog(self)
+        view.setWindowTitle("One-time pairing • valid for 90 seconds")
+        layout = QVBoxLayout(view)
+        layout.addWidget(QLabel(f"{url}   PIN {pin}"))
+        try:
+            import qrcode
+            buf = io.BytesIO()
+            qrcode.make(url + "/#pair=" + pin).save(buf, format="PNG")
+            pix = QPixmap()
+            pix.loadFromData(buf.getvalue())
+            img = QLabel()
+            img.setPixmap(pix)
+            layout.addWidget(img)
+        except ImportError:
+            pass
+        QTimer.singleShot(90000, view.close)
+        view.exec()
+
+    def _devices(self):
+        try:
+            devices = self._call("devices")
+            if not devices:
+                return self._notice("No paired devices.")
+            options = [dev + "  " + ", ".join(caps) for dev, caps in devices]
+            item, ok = QInputDialog.getItem(self, "Revoke access", "Select a device to disconnect", options, editable=False)
+            if ok:
+                self._notice(self._call("revoke", devices[options.index(item)][0]))
+        except Exception:
+            self._notice("Device management unavailable.")
+
+    def _reconnect(self):
+        try:
+            self._notice(self._call("reconnect"))
+        except (RuntimeError, TimeoutError):
+            self._notice("Gemini reconnect unavailable.")
+
+    def _network(self):
+        mode, ok = QInputDialog.getItem(self, "Dashboard network", "Select listener for this run",
+                ["Loopback only", "Private LAN with TLS", "Rotate LAN trust identity"], editable=False)
+        if not ok:
+            return
+        host, peer = "127.0.0.1", None
+        if mode.startswith("Rotate"):
+            host, ok = QInputDialog.getText(self, "Rotate identity and disconnect this LAN", "Private IPv4 address")
+            if ok:
+                try:
+                    self._notice(self._call("rotate", host))
+                except Exception:
+                    self._notice("Certificate rotation failed.")
+            return
+        if mode.startswith("Private"):
+            host, ok = QInputDialog.getText(self, "LAN opt-in", "This PC's private IPv4 address")
+            if not ok:
+                return
+            peer, ok = QInputDialog.getText(self, "LAN opt-in", "Only allow this phone's private IPv4 address")
+            if not ok:
+                return
+        try:
+            self._notice(self._call("network", host, peer))
+        except Exception:
+            self._notice("Network change failed. Select loopback to restore local access.")
+
+    def _workspace(self):
+        try:
+            rows = self._call("workspace")
+            if not rows:
+                return self._notice("Workspace is empty.")
+            labels = [f"{owner} / {name} ({size} bytes)" for owner, name, size in rows]
+            item, ok = QInputDialog.getItem(self, "Workspace", "Select an immutable file", labels, editable=False)
+            if not ok:
+                return
+            owner, name, size = rows[labels.index(item)]
+            data = self.controller.workspace.read(owner, name)
+            digest = sha256(data).hexdigest()
+            options = (["Restore", "Purge"] if owner.startswith("trash/") else
+                       ["Preview as text", "Share to a device", "Move to trash"])
+            if not owner.startswith("trash/") and owner not in ("memory","desktop"):
+                options.append("Copy to desktop workspace")
+            choice, ok = QInputDialog.getItem(self, "Workspace file", name, options, editable=False)
+            if not ok or self.controller.policy.stopped.is_set():
+                return
+            if choice == "Copy to desktop workspace":
+                return self._notice(self._call("promote", owner, name, digest))
+            if choice == "Preview as text":
+                return self._notice(data[:32768].decode("utf8", errors="replace"))
+            trash = {"Restore": "restore", "Purge": "purge", "Move to trash": "trash"}.get(choice)
+            if trash:
+                if trash == "purge" and QMessageBox.question(self, "Permanently delete this workspace file?",
+                        f"{owner} / {name} ({size} bytes)", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+                    return
+                return self._notice(self._call("trash",owner,name,digest,trash))
+            devices = [d for d, caps in self._call("devices") if "files" in caps and d != owner]
+            if not devices:
+                return self._notice("Pair a device with file access first.")
+            dev, ok = QInputDialog.getItem(self, "Approve file transfer",
+                f"Share {name} ({size} bytes) from {owner} with this device?", devices, editable=False)
+            if ok:
+                self._notice(self._call("share", owner, name, digest, dev))
+        except Exception:
+            self._notice("Workspace operation unavailable or conflicting filename.")
+
+    def _capture(self):
+        if not self.controller or not self.controller.session or self.controller.policy.stopped.is_set():
+            return self._notice("Connect a desktop conversation first.")
+        kind, ok = QInputDialog.getItem(self, "Capture one frame for review", "Source",
+                                          ["Primary screen", "Camera"], editable=False)
+        if not ok:
+            return
+        session = self.controller.session
+        if kind == "Primary screen":
+            screen = QApplication.primaryScreen()
+            if screen:
+                self._preview_capture(screen.grabWindow(0), session)
+            return
+        try:
+            from PyQt6.QtMultimedia import QCamera, QMediaCaptureSession, QVideoSink
+            if self._camera_session:
+                return
+            camera, capture, sink = QCamera(self), QMediaCaptureSession(self), QVideoSink(self)
+            capture.setCamera(camera)
+            capture.setVideoSink(sink)
+            self._camera_session = (camera, capture, sink)
+            self.privacy.setText(" Camera active · Capturing one frame ")
+            def finish(frame=None):
+                if not self._camera_session or self._camera_session[0] is not camera:
+                    return
+                image = frame.toImage() if frame is not None and frame.isValid() else None
+                self._camera_session = None
+                camera.stop()
+                capture.setCamera(None)
+                for obj in (sink, capture, camera):
+                    obj.deleteLater()
+                self._privacy_status()
+                if image is not None and not image.isNull():
+                    self._preview_capture(QPixmap.fromImage(image), session)
+            sink.videoFrameChanged.connect(finish)
+            QTimer.singleShot(3000, finish)
+            camera.start()
+        except (RuntimeError, ImportError):
+            self._notice("Camera capture unavailable.")
+
+    def _preview_capture(self, pix, session):
+        if pix.isNull() or self.controller.policy.stopped.is_set():
+            return
+        from PyQt6.QtCore import QBuffer, QIODevice
+        pix = pix.scaled(1280, 960, Qt.AspectRatioMode.KeepAspectRatio)
+        dlg = QMessageBox(self)
+        dlg.setText("Share this single frame with the current desktop Gemini conversation?")
+        dlg.setIconPixmap(pix.scaled(400, 300, Qt.AspectRatioMode.KeepAspectRatio))
+        dlg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        dlg.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        QTimer.singleShot(40000, dlg.reject)
+        if dlg.exec() != QMessageBox.StandardButton.Yes:
+            return
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        if pix.save(buf, "JPEG", 75):
+            try:
+                self.controller.submit(self.controller.share_frame, session, bytes(buf.data()), self.authority)
+            except RuntimeError:
+                self._notice("Capture delivery unavailable.")
+
+    def _input_status(self, active):
+        self._mic_active = bool(active) and not self._muted
+        self._privacy_status()
+
+    def _privacy_status(self):
+        if self.controller and self.controller.policy.stopped.is_set():
+            self.privacy.setText(" Stopped · Restart ULTRON to start again ")
+            return
+        mic = "off" if self._muted else "active" if self._mic_active else "requested"
+        camera = "active" if self._camera_session else "off"
+        self.privacy.setText(f" PC mic {mic} · Camera {camera} · Screen off ")
+
     def _on_title_changed(self, title: str):
-        if title.startswith("CMD:"):
+        if self._web.url() == QUrl.fromLocalFile(str(BASE_DIR / "dashboard/static/app.html")) and title.startswith("CMD:"):
             cmd = title[4:].strip()
             if cmd and callable(self.on_text_command):
                 self.on_text_command(cmd)
@@ -331,7 +656,7 @@ class UltronWebWindow(QMainWindow):
                 print(f"[ULTRON GUI] _eval_js warning: {e}", file=sys.stderr)
 
     def _on_state(self, state: str):
-        js = f"if (typeof updateAIState === 'function') updateAIState('{state}');"
+        js = f"if (typeof updateAIState === 'function') updateAIState({json.dumps(state)});"
         self._eval_js(js)
 
     def _on_log(self, text: str):
@@ -348,16 +673,28 @@ class UltronWebWindow(QMainWindow):
     def _on_reconfig(self, error_message: str = ""):
         dlg = ApiKeyDialog(self, error_message)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_key:
-            _write_api_key(dlg.result_key)
-            self._assistant_name = _read_full_config().get("assistant_name", "ULTRON") or "ULTRON"
+            try:
+                _write_api_key(dlg.result_key)
+            except Exception:
+                self._credential_failure()
+                return
+            self._assistant_name = load_desktop_settings().assistant_name
             self._ready = True
         else:
             QApplication.quit()
 
     def _toggle_mute(self):
+        if self.controller and self.controller.policy.stopped.is_set():
+            self._muted = True
+            return
         self._muted = not self._muted
+        self._privacy_status()
         state = "MUTED" if self._muted else "LISTENING"
-        self._on_state(state)
+        if self.controller:
+            self.controller.set_app_state(state)
+            self.controller.microphone_changed()
+        else:
+            self._on_state(state)
 
     def notify_phone_connected(self):
         self._eval_js("if (typeof showToast === 'function') showToast('PHONE CONNECTED', 'Remote device paired');")
@@ -377,6 +714,25 @@ class UltronUI:
         self._win = UltronWebWindow(face_path)
         self._win.show()
         self.root = _RootShim(self._app)
+
+    @property
+    def authority(self):
+        return self._win.authority
+
+    @property
+    def ready(self):
+        return self._win._ready
+
+    def attach_runtime(self, controller, text_command, interrupt):
+        self._win.controller = controller
+        self.on_text_command = text_command
+        self.on_interrupt = interrupt
+
+    def set_input_status(self, active):
+        self._win._input_sig.emit(active)
+
+    def set_metrics(self, metrics):
+        self._win._metrics_sig.emit(metrics)
 
     @property
     def muted(self) -> bool:
@@ -415,6 +771,15 @@ class UltronUI:
     def on_interrupt(self, cb):
         self._win.on_interrupt = cb
 
+    async def review(self, preview, request=None):
+        import concurrent.futures
+        future = concurrent.futures.Future()
+        self._win._review_sig.emit((preview, request), future)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(future), 42)
+        except TimeoutError:
+            return False
+
     def notify_phone_connected(self) -> None:
         self._win.notify_phone_connected()
 
@@ -425,7 +790,7 @@ class UltronUI:
         self._win._log_sig.emit(text)
 
     def wait_for_api_key(self):
-        while not self._win._ready:
+        while not self._win._ready and not self._win.controller.policy.stopped.is_set():
             time.sleep(0.1)
 
     def show_content(self, title: str, text: str):

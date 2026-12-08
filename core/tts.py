@@ -7,6 +7,10 @@ ElevenLabs  – cloud API (API key required, best quality)
 """
 from __future__ import annotations
 
+# This legacy implementation has no scoped authority. See docs/PERMISSION_MODEL.md.
+raise PermissionError("Legacy adapter disabled. Use the registered ULTRON operations.")
+
+
 import asyncio
 import concurrent.futures
 import os
