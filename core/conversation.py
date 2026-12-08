@@ -21,10 +21,13 @@ async def phone_conversation(provider, next_item, reply):
         async def send():
             while True:
                 kind, value = await next_item()
-                if kind == "microphone":
-                    await session.send_realtime_input(media={"data": value, "mime_type": INPUT_MIME})
-                elif kind == "chat":
-                    await send_text(session, value)
+                async with asyncio.timeout(5):
+                    if kind == "microphone":
+                        await session.send_realtime_input(media={"data": value, "mime_type": INPUT_MIME})
+                    elif kind == "microphone_end":
+                        await session.end_audio()
+                    elif kind == "chat":
+                        await send_text(session, value)
 
         async def receive():
             while True:

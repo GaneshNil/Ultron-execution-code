@@ -1,5 +1,6 @@
 """Windows session-local instance guards scoped to the current account SID."""
 import sys
+from contextlib import contextmanager
 
 
 def mutex_name(*, wake=False):
@@ -24,11 +25,14 @@ def acquire(*, wake=False):
 
 
 
-def desktop_microphone_available():
+@contextmanager
+def microphone_slot():
     if sys.platform != "win32":
-        return True
+        yield True
+        return
     handle = acquire(wake=True)
-    if handle is None:
-        return False
-    handle.Close()
-    return True
+    try:
+        yield handle is not None
+    finally:
+        if handle is not None:
+            handle.Close()

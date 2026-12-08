@@ -2,11 +2,27 @@
 import ast
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from tests.scan_distribution import reviewed_sources, source_archive
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class DistributionTests(unittest.TestCase):
+    def test_source_package_excludes_runtime_state(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config").mkdir()
+            (root / "config" / "API_KEYS.JSON").write_text("inert data", encoding="utf-8")
+            (root / "checkout.log").write_text("inert log", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"checkout.log[\s\S]*API_KEYS.JSON"):
+                reviewed_sources(root, {"config/API_KEYS.JSON", "checkout.log"})
+
+    def test_archive_is_independent_of_input_order(self):
+        first = {"a.txt": b"fixture", "dir/b.txt": b"another fixture"}
+        self.assertEqual(source_archive(first), source_archive(dict(reversed(list(first.items())))))
+
     def test_no_shipped_private_keys(self):
         self.assertFalse(list((ROOT / "config").rglob("*.key")), "bundled TLS key")
 

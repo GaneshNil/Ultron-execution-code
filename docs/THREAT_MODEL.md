@@ -11,3 +11,10 @@ Assets include provider keys, pairing material, conversation and memory, images/
 | Local user or dependency → secrets and history | Medium / high | Per-user DPAPI, protected directory ACL, no plaintext backup, bounded redacted audit. Existing backups and previous release identities require rotation. |
 | Setup, generated projects or background jobs → host | High / critical | Wheel hashes, manual project-local install, blocked host runs, notification-only monitoring. Packages and OS handoffs retain authority within the user account. |
 | Workload flood or abandoned sessions → availability/cost | Medium / high | Bounded input, queues, session count and timeouts, request budgets, device revocation. Paired Gemini sessions can incur usage. |
+
+## Phase 4 boundaries
+
+- The native HUD restricts requests to its local HTML and script. Its persistent Windows profile inherits private user-directory access controls and uses memory-only HTTP cache and cookies. Local reminder data remains sensitive user data. Device permissions and real camera/mic behavior require native acceptance.
+- The installer assumes a reviewed checkout and a standard Windows account. Its OS lock coordinates cooperating setup and launch checks. The same immutable requirements bytes drive install and readiness. Python packages and already-running processes retain the user's OS authority.
+- Dashboard status delivery is concurrent only across the bounded paired device set. Each send rechecks the device, status scope and active socket. Already handed-off output may finish. Existing session and review rules still govern commands and transfers.
+- The current source scan and ZIP verification apply to the reviewed working distribution. Historical Git objects, external copies and secrets outside its tested patterns require independent assessment. The license and redistribution decision is still open.

@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 from actions.proactive import ProactiveEngine
 from actions.system_monitor import SystemMonitor
@@ -11,7 +12,6 @@ from core.audio import DEVICE_ERRORS, SessionAudio
 from core.conversation import clean_transcript, phone_conversation, send_text
 from core.desktop_context import desktop_instruction, startup_greeting
 from core.desktop_services import DesktopServices
-from core.instance import desktop_microphone_available
 from core.live_provider import (
     GeminiLiveProvider,
     LiveProtocolError,
@@ -27,6 +27,17 @@ from memory.contracts import LocalMemory, MemoryReader
 _CALL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
 _MAX_TOOL_IDS = 4096
 _MAX_RETRIES = 5
+_DIRECT_SEARCH = re.compile(r"search (google|youtube|the web) for (.+)", re.IGNORECASE)
+_DIRECT_COMMANDS = {
+    "open calculator": ("open_app", {"app_name": "calculator"}),
+    "open notepad": ("open_app", {"app_name": "notepad"}),
+    "volume up": ("desktop_control", {"action": "volume_up"}),
+    "volume down": ("desktop_control", {"action": "volume_down"}),
+    "mute volume": ("desktop_control", {"action": "volume_mute"}),
+    "open google": ("browser_control", {"site": "google"}),
+    "open youtube": ("browser_control", {"site": "youtube"}),
+    "open wikipedia": ("browser_control", {"site": "wikipedia"}),
+}
 
 
 class UltronLive:
@@ -97,12 +108,34 @@ class UltronLive:
 
     async def _send_bound_text(self, session, text):
         if session is self.session and not self.policy.stopped.is_set():
+            command = text.strip()
+            direct = _DIRECT_COMMANDS.get(command.casefold())
+            if search := _DIRECT_SEARCH.fullmatch(command):
+                destination, query = search.groups()
+                operation = "youtube_video" if destination.lower() == "youtube" else "web_search"
+                direct = operation, {"query": query.strip()}
+            if direct:
+                await self._run_typed_command(session, *direct)
+                return
             try:
                 async with asyncio.timeout(5):
                     await send_text(session, text)
             except Exception:
                 audit("failed", "hud", "desktop_text", 0)
                 self.ui.write_log("ERR: Command delivery failed. Check connection status.")
+
+    async def _run_typed_command(self, session, operation, args):
+        # Only _send_bound_text can select this path, using the user's exact desktop input.
+        async def confirm_typed_request(_, request):
+            return self.policy.confirm_from_hud(request, self.ui.authority)
+
+        call = SimpleNamespace(id=None, name=operation, args=args)
+        reply = await dispatch_tool(call, policy=self.policy, workspace=self.workspace,
+                                    review=confirm_typed_request, session=lambda: self.session)
+        if session is self.session and not self.policy.stopped.is_set():
+            self.ui.show_content(self._asst_name, reply.response["result"])
+            if not self._audio or not self._audio.speaking:
+                self.set_app_state("MUTED" if self.ui.muted else "LISTENING")
 
     def set_app_state(self, state):
         if not self.policy.stopped.is_set():
@@ -214,7 +247,7 @@ class UltronLive:
                     audio.interrupt()
                     output = ""
                 elif message.data:
-                    audio.add_playback(message.data)
+                    await audio.add_playback(message.data)
                 if content:
                     if content.output_transcription and content.output_transcription.text:
                         output = (output + content.output_transcription.text)[:8000]
@@ -273,10 +306,18 @@ class UltronLive:
                 audit("failed", "background", "proactive", 0)
 
     async def _startup_greeting(self, session):
-        await asyncio.sleep(.3)
-        memory = await asyncio.to_thread(self._memory.snapshot)
-        await send_text(session, startup_greeting(memory))
-        self.ui.write_log("SYS: Startup briefing greeting sent.")
+        if self._wake_word:
+            prompt = "wake up ultron"
+        else:
+            await asyncio.sleep(.3)
+            memory = await asyncio.to_thread(self._memory.snapshot)
+            prompt = startup_greeting(memory)
+        # A cancelled send may have reached Gemini. Retry only before submission.
+        self._briefing_sent = True
+        async with asyncio.timeout(5):
+            await send_text(session, prompt)
+        if not self._wake_word:
+            self.ui.write_log("SYS: Startup briefing greeting sent.")
 
     def _build_config(self):
         settings = self._settings()
@@ -288,8 +329,7 @@ class UltronLive:
         self._asst_name = settings.assistant_name
         audio = SessionAudio(muted=lambda: self.ui.muted, stopped=self.policy.stopped.is_set,
                              state=self.set_app_state, device=self._audio_device,
-                             notice=self.ui.write_log, input_status=self.ui.set_input_status,
-                             capture_available=desktop_microphone_available)
+                             notice=self.ui.write_log, input_status=self.ui.set_input_status)
         started = None
         try:
             async with self._provider.desktop(instructions, declarations(self.policy.operations)) as session:
@@ -304,12 +344,8 @@ class UltronLive:
                     group.create_task(self._play_or_text(audio))
                     group.create_task(self._receive_desktop(session, audio))
                     group.create_task(self._run_proactive_mode(session, audio))
-                    if not self._briefing_sent:
-                        self._briefing_sent = True
-                        if self._wake_word:
-                            group.create_task(send_text(session, "wake up ultron"))
-                        elif settings.briefing:
-                            group.create_task(self._startup_greeting(session))
+                    if not self._briefing_sent and (self._wake_word or settings.briefing):
+                        group.create_task(self._startup_greeting(session))
         finally:
             if started is not None and time.monotonic() - started >= 30:
                 self._conn_backoff = 3

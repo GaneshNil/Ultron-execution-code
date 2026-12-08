@@ -7,7 +7,7 @@ echo    ULTRON AI Engine -- First-Time Setup
 echo ===================================================
 echo.
 
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 
 REM ── Check Python is installed ─────────────────────────────────────────
 where python >nul 2>nul
@@ -24,7 +24,7 @@ if %ERRORLEVEL% NEQ 0 (
 
 echo Running ULTRON setup...
 echo.
-python ULTRON_SETUP.py
+python -E -s ULTRON_SETUP.py
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

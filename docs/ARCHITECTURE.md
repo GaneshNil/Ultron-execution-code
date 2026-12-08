@@ -35,3 +35,7 @@ flowchart TD
 Windows-specific facilities include pywin32 namespaced instance ownership, NTFS ACL and reparse handling, DPAPI and msvcrt locks, Win32 application/volume handoff, Windows shell HTTPS associations, Qt screen/camera, and Windows batch/venv setup. System metrics use psutil. Qt capture remains native, locally previewed and outside model tool authority. Arbitrary windows, mouse, keyboard, process mutation and settings remain outside the implemented adapter contract.
 
 [Trust boundaries](THREAT_MODEL.md) · [Permissions](PERMISSION_MODEL.md) · [Architecture decision](adr/0001-modular-runtime.md)
+
+## Release validation boundaries
+
+The Windows HUD uses a private profile for native reminders. Qt closes the profile after the engine worker stops on normal shutdown. Its local asset allowlist remains at the page's request boundary. The phone browser retains its own origin-local store. Device status uses bounded fan-out with a fresh authorization check for each active socket. Installer and launcher readiness share a project-local OS lock and fingerprint the same copied requirements bytes. [HUD profile decision](adr/0002-windows-hud-profile.md) · [Platform acceptance](RELEASE_READINESS_REPORT.md)

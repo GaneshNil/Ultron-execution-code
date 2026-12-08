@@ -11,6 +11,8 @@ import wake_service
 from core.policy import LOG, Denied, Policy, configure_audit
 from dashboard.server import DashboardServer
 from memory import config_manager as cfg
+from memory import memory_manager
+from memory.contracts import LocalMemory
 from utils import env
 
 
@@ -68,6 +70,27 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                 env.get_api_key("unsupported")
             with self.assertRaises(ValueError):
                 env.save_config_key("unsupported","dummy")
+
+    def test_windows_legacy_memory_is_read_without_rewriting_the_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "long_term.json"
+            path.write_text('{"identity":{"name":{"value":"Fixture"}}}', encoding="utf-8-sig")
+            original = path.read_bytes()
+            with patch.object(memory_manager, "MEMORY_PATH", path):
+                snapshot = LocalMemory().snapshot()
+                self.assertIn("Name: Fixture", memory_manager.format_memory_for_prompt(snapshot))
+                with self.assertRaises(PermissionError):
+                    memory_manager.save_memory(snapshot)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_corrupt_legacy_memory_preserves_source_and_disables_personalization(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "long_term.json"
+            original = b'{"identity":'
+            path.write_bytes(original)
+            with patch.object(memory_manager, "MEMORY_PATH", path):
+                self.assertEqual(memory_manager.format_memory_for_prompt(LocalMemory().snapshot()), "")
+            self.assertEqual(path.read_bytes(), original)
 
     def test_tls_rotation_replaces_legacy_bundle_and_exports_public_root(self):
         from types import SimpleNamespace

@@ -1,23 +1,25 @@
 """Session-owned PCM queues and device streams. Hardware is resolved lazily."""
 import asyncio
 
+from core.instance import microphone_slot
+
 INPUT_MIME = "audio/pcm;rate=16000"
 _PLAYBACK_SLICE = 2400  # 50 ms of mono 24 kHz PCM16.
 DEVICE_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
 
 
 class SessionAudio:
-    def __init__(self, *, muted, stopped, state, device=None, notice=None, input_status=None,
-                 capture_available=None):
+    def __init__(self, *, muted, stopped, state, device=None, notice=None, input_status=None):
         self._muted = muted
         self._stopped = stopped
         self._state = state
         self._device = device
         self._notice = notice or (lambda _: None)
         self._input_status = input_status or (lambda _: None)
-        self._capture_available = capture_available or (lambda: True)
         self.input = asyncio.Queue(maxsize=200)
         self.playback = asyncio.Queue(maxsize=64)
+        self._playback_space = asyncio.Event()
+        self._playback_generation = 0
         self.speaking = False
         self.interrupted = False
         self._turn_complete = False
@@ -39,18 +41,20 @@ class SessionAudio:
     def pause_input(self, paused):
         self._paused = paused
         if paused:
-            self._drain(self.input)
+            self._end_input()
 
     def microphone_changed(self):
         self._capture_generation += 1
+        self._end_input()
+
+    def _end_input(self):
         self._drain(self.input)
         self.input.put_nowait(None)
 
     def interrupt(self):
         self.interrupted = True
         self._turn_complete = False
-        self._drain(self.playback)
-        self._speaking(False)
+        self._discard_playback()
 
     def finish_turn(self):
         self.interrupted = False
@@ -60,7 +64,12 @@ class SessionAudio:
 
     def disable_playback(self):
         self._output_available = False
+        self._discard_playback()
+
+    def _discard_playback(self):
+        self._playback_generation += 1
         self._drain(self.playback)
+        self._playback_space.set()
         self._speaking(False)
 
     def _speaking(self, value):
@@ -68,16 +77,20 @@ class SessionAudio:
             self.speaking = value
             self._state("SPEAKING" if value else "MUTED" if self._muted() else "LISTENING")
 
-    def add_playback(self, data):
+    async def add_playback(self, data):
         if self.interrupted or self._stopped() or not self._output_available:
             return
-        self._turn_complete = False
         # PCM16 requires complete samples.
-        if len(data) % 2:
+        if not data or len(data) % 2:
             return
+        self._turn_complete = False
+        generation = self._playback_generation
         for offset in range(0, len(data), _PLAYBACK_SLICE):
-            if self.playback.full():
-                break
+            while self.playback.full():
+                self._playback_space.clear()
+                await self._playback_space.wait()
+                if generation != self._playback_generation or self._stopped():
+                    return
             self.playback.put_nowait(data[offset:offset + _PLAYBACK_SLICE])
 
     async def send(self, session):
@@ -109,10 +122,11 @@ class SessionAudio:
                 continue
             generation = self._capture_generation
             try:
-                if not self._capture_available():
+                with microphone_slot() as available:
+                    if available:
+                        await self._capture_stream(loop, generation)
+                if not available:
                     await asyncio.sleep(.1)
-                    continue
-                await self._capture_stream(loop, generation)
             except DEVICE_ERRORS:
                 self._notice("ERR: PC microphone unavailable. Check the device, then toggle PC mic to retry.")
                 await self._wait_for_capture_change(generation, should_remain=lambda: not self._muted())
@@ -147,7 +161,9 @@ class SessionAudio:
                                                  blocksize=512) as stream:
                 while not self._stopped():
                     try:
-                        chunk = await asyncio.wait_for(self.playback.get(), .05)
+                        async with asyncio.timeout(.05):
+                            chunk = await self.playback.get()
+                        self._playback_space.set()
                     except TimeoutError:
                         if self._turn_complete:
                             self._speaking(False)

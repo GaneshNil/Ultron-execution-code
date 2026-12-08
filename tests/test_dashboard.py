@@ -3,11 +3,14 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from hashlib import sha256
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
 import httpx
+from fastapi import WebSocketDisconnect
 
+from core.conversation import phone_conversation
 from core.workspace import MAX_FILE, Workspace
 from dashboard.server import COOKIE, DashboardServer
 
@@ -142,6 +145,30 @@ class DashboardTests(IsolatedAsyncioTestCase):
             self.assertEqual((await events.get())["type"],"websocket.close")
         self.assertEqual((await self.c.post("/api/device-login")).status_code,401)
 
+    async def test_status_delivery_does_not_wait_for_another_device(self):
+        release = asyncio.Event()
+        received = asyncio.Event()
+
+        async def departing_device(payload):
+            await release.wait()
+            raise WebSocketDisconnect()
+
+        async def healthy_device(payload):
+            received.set()
+
+        slow = await self.pair()
+        self.s.devices[slow].sockets["status"] = SimpleNamespace(
+            send_json=departing_device, close=AsyncMock())
+        fast = await self.pair()
+        self.s.devices[fast].sockets["status"] = SimpleNamespace(
+            send_json=healthy_device, close=AsyncMock())
+        delivery = asyncio.create_task(self.s.broadcast({"type": "state", "state": "LISTENING"}))
+        try:
+            await asyncio.wait_for(received.wait(), .5)
+        finally:
+            release.set()
+            await delivery
+
     async def test_expired_socket_cannot_enqueue(self):
         token = await self.pair(("status","chat"))
         async with self.socket("/ws",token=token) as (q, events):
@@ -173,6 +200,80 @@ class DashboardTests(IsolatedAsyncioTestCase):
             self.assertEqual((await events.get())["type"],"websocket.close")
         await self.s.revoke()
         self.assertTrue(cancelled.is_set())
+
+    async def test_mic_disconnect_discards_unsent_pcm_and_ends_stream_before_reconnect(self):
+        first_frame = asyncio.Event()
+        resume = asyncio.Event()
+        seen = asyncio.Queue()
+
+        async def send_pcm(*, media):
+            await seen.put(("microphone", media["data"]))
+            if not first_frame.is_set():
+                first_frame.set()
+                await resume.wait()
+
+        @asynccontextmanager
+        async def connect():
+            incoming = asyncio.Queue()
+
+            async def read_from_provider():
+                while True:
+                    yield await incoming.get()
+
+            yield SimpleNamespace(
+                send_realtime_input=send_pcm, receive=read_from_provider,
+                end_audio=AsyncMock(side_effect=lambda: seen.put_nowait(("microphone_end", None))),
+                send_client_content=AsyncMock(side_effect=lambda **kwargs: seen.put_nowait(
+                    ("chat", kwargs["turns"]["parts"][0]["text"]))),
+            )
+
+        async def relay(next_item, reply):
+            await phone_conversation(SimpleNamespace(phone=connect), next_item, reply)
+
+        self.s.conversation = relay
+        token = await self.pair(("microphone", "chat", "status"))
+        async with self.socket("/ws/phone-audio", token=token) as (read, events):
+            self.assertEqual((await events.get())["type"], "websocket.accept")
+            await read.put({"type": "websocket.receive", "bytes": b"\x00\x00"})
+            await asyncio.wait_for(first_frame.wait(), 1)
+            await read.put({"type": "websocket.receive", "bytes": b"\x01\x01"})
+        response = await self.c.post("/api/command", json={"text": "fresh chat"})
+        self.assertEqual(response.status_code, 200)
+        async with self.socket("/ws/phone-audio", token=token) as (read, events):
+            self.assertEqual((await events.get())["type"], "websocket.accept")
+            await read.put({"type": "websocket.receive", "bytes": b"\x02\x02"})
+            resume.set()
+            self.assertEqual(await asyncio.wait_for(seen.get(), 1), ("microphone", b"\x00\x00"))
+            self.assertEqual(await asyncio.wait_for(seen.get(), 1), ("microphone_end", None))
+            self.assertEqual(await asyncio.wait_for(seen.get(), 1), ("chat", "fresh chat"))
+            self.assertEqual(await asyncio.wait_for(seen.get(), 1), ("microphone", b"\x02\x02"))
+
+    async def test_failed_phone_worker_does_not_replay_queued_chat(self):
+        entered = asyncio.Event()
+        fail = asyncio.Event()
+        seen = asyncio.Queue()
+
+        async def failing(next_item, reply):
+            await seen.put(await next_item())
+            entered.set()
+            await fail.wait()
+            raise OSError("synthetic connection loss")
+
+        self.s.conversation = failing
+        token = await self.pair(("status", "chat"))
+        await self.c.post("/api/command", json={"text": "first chat"})
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.c.post("/api/command", json={"text": "stale chat"})
+        fail.set()
+        await asyncio.wait_for(self.s.devices[token].worker, 1)
+        self.assertEqual(await seen.get(), ("chat", "first chat"))
+
+        async def recovered(next_item, reply):
+            await seen.put(await next_item())
+
+        self.s.conversation = recovered
+        await self.c.post("/api/command", json={"text": "fresh chat"})
+        self.assertEqual(await asyncio.wait_for(seen.get(), 1), ("chat", "fresh chat"))
 
     async def test_device_capabilities_body_limits_and_throttle(self):
         await self.pair()
