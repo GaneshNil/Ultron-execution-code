@@ -674,6 +674,22 @@ class UltronUI:
         self.root = _RootShim(self._app)
 
     @property
+    def authority(self):
+        return self._win.authority
+
+    @property
+    def ready(self):
+        return self._win._ready
+
+    def attach_runtime(self, controller, text_command, interrupt):
+        self._win.controller = controller
+        self.on_text_command = text_command
+        self.on_interrupt = interrupt
+
+    def set_metrics(self, metrics):
+        self._win._metrics_sig.emit(metrics)
+
+    @property
     def muted(self) -> bool:
         return self._win._muted
 

@@ -24,14 +24,14 @@ class UltronLive:
                  audio_device=None, wake_word=False):
         self.ui = ui
         self.workspace = workspace
-        self.policy = Policy(hud=ui._win.authority)
+        self.policy = Policy(hud=ui.authority)
         self._provider = provider if provider is not None else GeminiLiveProvider()
         self._memory = memory if memory is not None else LocalMemory()
         self._settings = settings
         self._audio_device = audio_device
         self._wake_word = wake_word
         self._services = DesktopServices(self.policy, workspace, review=ui.review,
-                                         conversation=self._remote_conversation, authority=ui._win.authority)
+                                         conversation=self._remote_conversation, authority=ui.authority)
         self._loop = None
         self._main_task = None
         self._start_lock = threading.Lock()
@@ -44,9 +44,7 @@ class UltronLive:
         self._asst_name = "ULTRON"
         self._audio = None
         self.session = None
-        ui.on_text_command = self._on_text_command
-        ui.on_interrupt = self.interrupt
-        ui._win.controller = self
+        ui.attach_runtime(self, self._on_text_command, self.interrupt)
 
     def submit(self, operation, *args, **kwargs) -> Future:
         """Bridge native UI actions to the owning loop and include them in shutdown."""
@@ -182,7 +180,7 @@ class UltronLive:
                 audit("failed", "background", "monitor", 0)
                 continue
             metrics = self._sys_monitor.metrics
-            self.ui._win._metrics_sig.emit(metrics)
+            self.ui.set_metrics(metrics)
             await self._services.broadcast(metrics)
             if alert:
                 self.ui.write_log(alert)
@@ -255,7 +253,7 @@ class UltronLive:
                     self.ui.write_log("ERR: API key missing or invalid — please re-enter your key.")
                     self.set_app_state("SLEEPING")
                     self.ui.prompt_reconfig()
-                    while not self.ui._win._ready and not self.policy.stopped.is_set():
+                    while not self.ui.ready and not self.policy.stopped.is_set():
                         await asyncio.sleep(.1)
                     self._conn_backoff = 3
                     continue

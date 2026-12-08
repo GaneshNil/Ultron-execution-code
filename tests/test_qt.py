@@ -33,3 +33,11 @@ class QtReviewTests(TestCase):
         self.win.controller.set_app_state.assert_called_once_with("LISTENING")
         self.win._toggle_mute()
         self.win.controller.set_app_state.assert_called_with("MUTED")
+
+    def test_management_wait_keeps_gui_events_running(self):
+        future = Future()
+        self.win.controller.submit.return_value = future
+        self.ui.QTimer.singleShot(0, lambda: future.set_result("fixture result"))
+        self.assertEqual(self.win._call("workspace"), "fixture result")
+        self.win.controller.submit.assert_called_once_with(
+            self.win.controller.manage, "workspace", authority=self.win.authority)

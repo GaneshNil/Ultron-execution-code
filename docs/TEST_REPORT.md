@@ -18,3 +18,19 @@ Run date 2026-12-08. Host Fedora 45 KDE, x86-64, Python 3.15.2, pytest 9.2.0 and
 The initial sandbox blocked local sockets and stalled a thread-wakeup test. The full suite and loopback browser check were rerun under approved local execution. A first Qt smoke harness supplied empty application arguments and aborted before loading WebEngine. The corrected harness supplied a program name and passed.
 
 **Blocked acceptance.** Four native tests require Windows: real DPAPI migration, private directory ACL and TLS reopen, elevated-token refusal and per-user mutex behavior. Physical phone trust and audio, Windows hot switching, pywin32 launcher/volume/message handoffs, actual camera/screen capture, package installation and a real Gemini session remain unverified. The Live provider and OS side effects were mocked. No firewall, boot configuration or device trust store was modified. [Acceptance procedures](TEST_PLAN.md)
+
+# Phase 2 verification results
+
+Fedora 45 x86-64, December 8, 2026. Phase 1 baseline at d7a17aa returned 61 passed, 4 skipped and 52 passing subtests. Phase 2 was additionally run with clean CPython 3.11.18 and the locked shared test group. Windows did not run in this session.
+
+| Check | Command or environment | Actual result |
+|---|---|---|
+| Clean Linux regression and coverage | `env COVERAGE_FILE=/tmp/ultron-phase2-311.coverage QT_QPA_PLATFORM=offscreen /tmp/ultron-phase2-venv/bin/python -m coverage run -m pytest -q` and `env COVERAGE_FILE=/tmp/ultron-phase2-311.coverage /tmp/ultron-phase2-venv/bin/python -m coverage report` | **69 passed, 7 skipped, 52 subtests passed**. Skips were four Windows and three Qt tests. Branch-enabled scope measured **72% combined**. Policy 92%, dispatcher 83%, dashboard server 85%, runtime 67%, services 60%, audio 69%. |
+| Offscreen Qt plus full Python suite | `env PYTHONPATH=/tmp/ultron-review-qt QT_QPA_PLATFORM=offscreen pytest -q` on host CPython 3.15.2 | **72 passed, 4 Windows-only skipped, 52 subtests passed**. |
+| Client and browser | `node tests/dashboard_client.test.cjs` and `env ULTRON_TEST_BROWSER=/opt/brave.com/brave/brave python -m tests.browser_smoke` | JS **3 passed**. Real local browser pairing, authenticated WebSocket, reconnect and reminders passed. The initial browser invocation mixed Python 3.11 with a Playwright extension built for 3.15 and failed before launch. The rerun used the matching host interpreter. |
+| Reproducible test install | Clean isolated CPython 3.11 venv, `python -m pip --isolated install --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r tests/requirements-ci.lock` and `python -m pip check` | Installed from hashes. No broken requirements found. |
+| Shared import smoke | Imported main, runtime, policy, provider, Windows adapter, config and ASGI in clean CPython 3.11 | Imported without loading Qt, Gemini SDK, PortAudio, pywin32 or Playwright. |
+| Static and CI configuration | `ruff check .`, `python -m compileall -q .`, `python -m tests.scan_distribution`, Git diff check and YAML parser | Passed. YAML correction applied to quote pip wheel-only arguments as folded scalars. Workflow structure and hash flags verified. CI hosted jobs have yet to run. |
+| Dependency and license metadata | `python tests/audit_dependencies.py` and separate PyPI metadata review | **56 unique pinned versions checked, zero OSV results**. All 56 provided license metadata. Qt bindings reported GPL-3.0-only on PyPI. Qt runtime wheels reported LGPL v3. Metadata review does not clear redistribution rights. |
+
+The new tests cover native authority with a fake platform, remote-vs-desktop provider config, cancellation after failed startup, listener ownership and revocation, queued PCM and device cleanup, desktop tool round trip and EOF, settings aliases, and installation recovery. No provider key or real user data was used. Phase 1 native, live provider and physical phone gates remain open.

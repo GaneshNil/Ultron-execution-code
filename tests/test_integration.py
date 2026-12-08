@@ -24,7 +24,7 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.shelf.close)
         self.authority = object()
         self.ui = MagicMock()
-        self.ui._win.authority = self.authority
+        self.ui.authority = self.authority
         self.ui.muted = True
         self.ui.review = AsyncMock(return_value=False)
         from core.live import UltronLive
@@ -206,7 +206,7 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         def reconfigure():
             self.live.policy.stop()
         self.ui.prompt_reconfig.side_effect = reconfigure
-        self.ui._win._ready = True
+        self.ui.ready = True
         with patch.object(self.live, "_build_config",side_effect=failure):
             await self.live._live_loop()
         self.ui.prompt_reconfig.assert_called_once()

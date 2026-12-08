@@ -1,0 +1,9 @@
+# Extension development
+
+Add a statically reviewed entry in core/tools.py. An operation has a unique registry key, description, required string fields, output schema, risk, permitted source, dependency, optional resource namespace and native capability, timeout, cancellation behavior and audit contract. The same catalogue creates Gemini declarations. Keep argument constraints in policy and use the immutable approved payload inside the handler. The registry snapshot is fixed for the lifetime of a policy instance.
+
+Handlers receive the workspace, claimed request, immutable-decoded arguments and approved native handoff. Return a value matching the output schema. The dispatcher keeps the previous result payload and adds status and code. A timeout reports an indeterminate handoff outcome where appropriate. Completed side effects cannot be cancelled retroactively. Give any new blocking I/O an adapter-level deadline and preserve redacted audit events.
+
+The fixture_echo test registers a harmless R1 test operation, verifies its declaration, denies a remote request and a fake affirmative review, then succeeds with native confirmation. It is absent from the shipped catalogue. Review and test argument tampering, missing capabilities, session replacement, emergency stop and redaction whenever adding an operation. [Fixture](../tests/test_architecture.py) · [Permission model](PERMISSION_MODEL.md)
+
+Future MCP, workflow or agent integrations must adapt to explicit capability scopes and the applicable authority at the ingress. Model-facing plugins cannot approve, register or execute their own tools. A new AI provider implements the desktop and phone Live interfaces without sharing context. Repository interfaces should expose bounded, coherent snapshots and audited writes. Generated execution would need a separately authorized restricted worker.

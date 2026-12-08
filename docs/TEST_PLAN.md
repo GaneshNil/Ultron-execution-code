@@ -14,3 +14,11 @@ Run from repository root using a host with FastAPI, httpx, uvicorn, cryptography
 | Phone acceptance | Verify fingerprint before trusting the public certificate. Test QR/manual PIN, PCM in/out, reconnect, active revocation, file round-trip, expiry, rotation, failed-bind rollback and loopback restoration. Check other peer/origin denial. |
 | Provider and privacy | With approved test account, content and cost, verify the configured Live model, mute, single-frame preview/cancel, tool approval and emergency stop during phone audio and native review. |
 | Release | Inspect the deliverable archive without .git for private keys, credentials, real user files and built caches. Never use the old commit as a runnable fallback. |
+
+## Phase 2 foundation checks
+
+Create a disposable CPython 3.11 environment and install tests/requirements-ci.lock with `python -m pip install --only-binary=:all: --require-hashes -r tests/requirements-ci.lock`. Use pip check, `ruff check .`, `python -m tests.scan_distribution`, `python -m coverage run -m pytest -q` and `python -m coverage report`. The Windows CI job also uses requirements-win.lock and exercises native fixtures when runner permissions allow. Install PyQt runtime bindings to include the offscreen UI tests. Both dependency locks are checked by the OSV command.
+
+To regenerate the shared lock, use `uv pip compile --universal --python-version 3.11 --only-binary :all: --generate-hashes --default-index https://pypi.org/simple -c requirements-win.lock -o tests/requirements-ci.lock tests/requirements-ci.in`. The tracked Windows runtime lock remains the application lock.
+
+Compare future coverage with the measured 72% branch-enabled shared baseline. Prioritize the lower-coverage dashboard device management branches, stop during PCM input and native storage initialization. No overall percentage substitutes for those behavior and security checks. [Results](TEST_REPORT.md)

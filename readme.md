@@ -11,3 +11,5 @@ ULTRON uses Gemini Live for voice and text, a PyQt6 HUD for local control, and a
 5. The dashboard starts at loopback port 8000. **Network** opts into private LAN TLS for one phone address. **Pair device** displays a one-time code and QR. Establish client trust before pairing. **Devices** revokes access. [Transport and pairing instructions](docs/SECURITY_AUDIT_REPORT.md)
 
 Generated projects and uploaded files stay in a bounded workspace. Use **Workspace** to preview, share, trash or restore a file. The feature matrix lists supported controls, restricted adapters and outstanding verification. [Feature status](docs/FEATURE_STATUS_MATRIX.md)
+
+Phase 2 adds a modular runtime and a hash-checked installation marker. Run the explicit setup again after upgrading from Phase 1. [Architecture](docs/ARCHITECTURE.md) · [Windows setup](docs/WINDOWS_SETUP.md) · [Phase 2 handover](docs/PHASE_02_HANDOVER.md)

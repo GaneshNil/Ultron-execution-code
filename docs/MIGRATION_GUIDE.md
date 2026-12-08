@@ -1,0 +1,7 @@
+# Phase 1 to Phase 2 migration
+
+- Keep the same ordinary Windows account and checkout. Rerun explicit setup for the launch marker. The production Windows lock and primary provider configuration are carried forward.
+- Preferences remain in config/api_keys.json with the existing current-user DPAPI envelope. Runtime settings validate types and display JARVIS/HUNNY aliases as ULTRON while retaining the original disk values, custom names, and unknown preferences. Earlier plaintext credentials use the existing atomic migration. [Credentials](SECURITY_AUDIT_REPORT.md)
+- Workspace files, notes, browser reminders and legacy long-term memory retain their existing formats and scope. The workspace now reads notes in one SQLite snapshot. User notes remain untrusted prompt context. Export and backend reminder behavior remain Phase 3 work.
+- Treat the on-disk formats as version 1 contracts. Preferences write under the process reentrant lock and platform file lock. Legacy long-term memory is read-only. Workspace commits use locked SQLite transactions and resource digests when needed. Browser reminders remain origin-local. Future schema changes need explicit version stamps, readers for the previous version and an atomic downgrade or recovery plan. No new stored version marker is required for this extraction.
+- Existing Gemini tool names and result payloads remain. Consumers can optionally read status and code. Native monitor, microphone, capture and managed dashboard entry points keep their Phase 1 authority.

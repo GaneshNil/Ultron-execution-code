@@ -15,3 +15,14 @@
 | Wake word | IMPLEMENTED_NOT_VERIFIED | Explicit console consent, headless denial, user-scoped Windows instance guard. |
 | OS scheduling, game updater, arbitrary keyboard/mouse and power controls | DISABLED_FOR_SECURITY | Legacy backends lack resource-scoped authority. |
 | Local providers, alternate STT/TTS, dormant CRM and full Linux integration | DEFERRED | Outside supported Phase 1 runtime. |
+
+## Phase 2 verification updates
+
+| Feature | Status | Verified behavior and open checks |
+|---|---|---|
+| Shared core imports and static tool catalogue | VERIFIED_WORKING | Clean Linux CPython 3.11 import, immutable registration, synthetic tool schemas and status/error contract. |
+| Runtime lifecycle and session separation | VERIFIED_WORKING | Modeled single-owner startup, partial failure, stop, listener swap, desktop EOF and tool-free phone sessions. |
+| Setup validation and reproducibility | WORKING_WITH_LIMITATIONS | Hash-locked Linux verifier and simulated Windows installer. Real Windows installation and uninstall are BLOCKED. |
+| Windows/Linux hosted CI | IMPLEMENTED_NOT_VERIFIED | Workflow parses and its commands passed locally where applicable. Hosted runs are pending. |
+| Native Windows app, capture, microphone, credential, ACL and TLS paths | BLOCKED | Same Windows and physical device release gates as Phase 1. No simulated result clears a native gate. |
+| Gemini Live deployment | IMPLEMENTED_NOT_VERIFIED | Existing model retained. Provider, config and authorization tested with fakes. Real session and successor model qualification remain open. |
