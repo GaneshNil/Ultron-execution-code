@@ -242,6 +242,7 @@ class UltronWebWindow(QMainWindow):
     _review_sig = pyqtSignal(object, object)
     _metrics_sig = pyqtSignal(dict)
     _privacy_sig = pyqtSignal(str)
+    _input_sig = pyqtSignal(bool)
 
     def __init__(self, face_path: str = "face.png"):
         super().__init__()
@@ -259,6 +260,7 @@ class UltronWebWindow(QMainWindow):
         self._review_open = False
         self._camera_session = None
         self._muted = True
+        self._mic_active = False
         self._ready = True
         self._assistant_name = "ULTRON"
         self.on_text_command = None
@@ -337,10 +339,11 @@ class UltronWebWindow(QMainWindow):
         self.addToolBar(bar)
         self.privacy = QLabel(" PC mic off · Camera off · Screen off ")
         self._privacy_sig.connect(self.privacy.setText)
+        self._input_sig.connect(self._input_status)
         bar.addWidget(self.privacy)
         for label, fn in [("PC mic", self._toggle_mute), ("Share capture", self._capture),
                           ("Pair device", self._pair), ("Devices", self._devices),
-                          ("Network", self._network), ("Workspace", self._workspace),
+                          ("Network", self._network), ("Reconnect", self._reconnect), ("Workspace", self._workspace),
                           ("Permissions", self._permissions), ("Emergency stop", self._stop)]:
             bar.addAction(label, fn)
 
@@ -486,6 +489,12 @@ class UltronWebWindow(QMainWindow):
         except Exception:
             self._notice("Device management unavailable.")
 
+    def _reconnect(self):
+        try:
+            self._notice(self._call("reconnect"))
+        except (RuntimeError, TimeoutError):
+            self._notice("Gemini reconnect unavailable.")
+
     def _network(self):
         mode, ok = QInputDialog.getItem(self, "Dashboard network", "Select listener for this run",
                 ["Loopback only", "Private LAN with TLS", "Rotate LAN trust identity"], editable=False)
@@ -613,8 +622,17 @@ class UltronWebWindow(QMainWindow):
             except RuntimeError:
                 self._notice("Capture delivery unavailable.")
 
+    def _input_status(self, active):
+        self._mic_active = bool(active) and not self._muted
+        self._privacy_status()
+
     def _privacy_status(self):
-        self.privacy.setText(f" PC mic {'off' if self._muted else 'enabled'} · Camera off · Screen off ")
+        if self.controller and self.controller.policy.stopped.is_set():
+            self.privacy.setText(" Stopped · Restart ULTRON to start again ")
+            return
+        mic = "off" if self._muted else "active" if self._mic_active else "requested"
+        camera = "active" if self._camera_session else "off"
+        self.privacy.setText(f" PC mic {mic} · Camera {camera} · Screen off ")
 
     def _on_title_changed(self, title: str):
         if self._web.url() == QUrl.fromLocalFile(str(BASE_DIR / "dashboard/static/app.html")) and title.startswith("CMD:"):
@@ -674,6 +692,7 @@ class UltronWebWindow(QMainWindow):
         state = "MUTED" if self._muted else "LISTENING"
         if self.controller:
             self.controller.set_app_state(state)
+            self.controller.microphone_changed()
         else:
             self._on_state(state)
 
@@ -708,6 +727,9 @@ class UltronUI:
         self._win.controller = controller
         self.on_text_command = text_command
         self.on_interrupt = interrupt
+
+    def set_input_status(self, active):
+        self._win._input_sig.emit(active)
 
     def set_metrics(self, metrics):
         self._win._metrics_sig.emit(metrics)

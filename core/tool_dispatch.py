@@ -33,7 +33,7 @@ async def dispatch_tool(fc, *, policy, workspace, review, session):
         bound_session = session()
         if bound_session is None:
             raise Denied("No active desktop session.")
-        args = dict(fc.args or {})
+        args = {} if fc.args is None else fc.args
         request = policy.prepare(fc.name, args, workspace, correlation=correlation)
         if policy.needs_review(request):
             preview = (f"Gemini requests {request.operation}\n{spec.description}"

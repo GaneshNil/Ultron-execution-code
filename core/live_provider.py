@@ -1,7 +1,9 @@
 """Gemini is imported only at the boundary that opens a provider connection."""
 import asyncio
+import os
+import re
 from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from typing import Protocol
 
 from core.policy import audit
@@ -9,10 +11,27 @@ from memory.config_manager import get_gemini_key
 
 LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
 _API_VERSION = "v1beta"
+_CONNECT_SECONDS = 15
+_MODEL_ID = re.compile(r"(?:models/)?gemini-[a-z0-9][a-z0-9.-]{0,95}")
 
 
 class ApiKeyMissing(RuntimeError):
     """The provider requires credential input from the native desktop."""
+
+
+class ModelUnavailable(RuntimeError):
+    """The configured Gemini Live model could not be selected."""
+
+
+class LiveProtocolError(RuntimeError):
+    """A provider event cannot be safely correlated with a desktop request."""
+
+
+def selected_model(override=None):
+    value = override if override is not None else os.environ.get("ULTRON_GEMINI_MODEL", LIVE_MODEL)
+    if not isinstance(value, str) or not _MODEL_ID.fullmatch(value):
+        raise ModelUnavailable("Invalid Gemini Live model setting.")
+    return value if value.startswith("models/") else "models/" + value
 
 
 class LiveSession(Protocol):
@@ -20,6 +39,7 @@ class LiveSession(Protocol):
     async def send_client_content(self, *, turns, turn_complete=True) -> None: ...
     async def send_realtime_input(self, *, media) -> None: ...
     async def send_tool_response(self, *, function_responses) -> None: ...
+    async def end_audio(self) -> None: ...
 
 
 class LiveProvider(Protocol):
@@ -41,6 +61,9 @@ class _GeminiSession:
     async def send_realtime_input(self, *, media):
         await self._session.send_realtime_input(media=media)
 
+    async def end_audio(self):
+        await self._session.send_realtime_input(audio_stream_end=True)
+
     async def send_tool_response(self, *, function_responses):
         await self._session.send_tool_response(function_responses=[
             self._types.FunctionResponse(id=item.id, name=item.name, response=item.response)
@@ -49,7 +72,7 @@ class _GeminiSession:
 
 
 class GeminiLiveProvider:
-    def __init__(self, key=get_gemini_key, *, model=LIVE_MODEL):
+    def __init__(self, key=get_gemini_key, *, model=None):
         self._key = key
         self._model = model
 
@@ -60,7 +83,6 @@ class GeminiLiveProvider:
             "input_audio_transcription": {},
             "system_instruction": instructions,
             "tools": [{"function_declarations": declarations}],
-            "session_resumption": {},
             "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": "Charon"}}},
         })
 
@@ -75,7 +97,9 @@ class GeminiLiveProvider:
 
     @asynccontextmanager
     async def _open(self, config):
-        key = await asyncio.to_thread(self._key)
+        model = selected_model(self._model)
+        async with asyncio.timeout(_CONNECT_SECONDS):
+            key = await asyncio.to_thread(self._key)
         if not key:
             raise ApiKeyMissing("Enter a Gemini key on the desktop.")
 
@@ -83,15 +107,23 @@ class GeminiLiveProvider:
         from google.genai import types
 
         client = genai.Client(api_key=key, http_options={"api_version": _API_VERSION})
+        scope = AsyncExitStack()
         try:
-            async with client.aio.live.connect(model=self._model, config=config) as session:
-                yield _GeminiSession(session, types)
+            async with asyncio.timeout(_CONNECT_SECONDS):
+                session = await scope.enter_async_context(client.aio.live.connect(model=model, config=config))
+            yield _GeminiSession(session, types)
         finally:
             try:
                 async with asyncio.timeout(3):
-                    await client.aio.aclose()
+                    await scope.aclose()
             except Exception:
-                audit("failed", "provider", "gemini_close", 0)
+                audit("failed", "provider", "gemini_session_close", 0)
+            finally:
+                try:
+                    async with asyncio.timeout(3):
+                        await client.aio.aclose()
+                except Exception:
+                    audit("failed", "provider", "gemini_close", 0)
 
 
 def exception_leaves(error):
@@ -108,6 +140,14 @@ def classify_failure(error):
            or getattr(ex, "code", None) == 401
            or "API key not valid" in str(ex) for ex in leaves):
         return "credential"
+    if any(isinstance(ex, ModelUnavailable) or getattr(ex, "code", None) == 404
+           or getattr(ex, "status", None) == "NOT_FOUND" for ex in leaves):
+        return "model"
+    if any(getattr(ex, "code", None) == 429 or getattr(ex, "status", None) == "RESOURCE_EXHAUSTED"
+           or getattr(getattr(ex, "rcvd", None), "code", None) == 1013 for ex in leaves):
+        return "rate_limit"
+    if any(isinstance(ex, LiveProtocolError) for ex in leaves):
+        return "protocol"
     if any(isinstance(ex, (OSError, TimeoutError)) for ex in leaves):
         return "connection"
     return "provider"
