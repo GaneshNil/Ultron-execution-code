@@ -2,15 +2,14 @@
 import asyncio
 from contextlib import asynccontextmanager
 from hashlib import sha256
-import importlib.util
 from pathlib import Path
 import ssl
-import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from core.live_provider import ApiKeyMissing, exception_leaves
 from core.policy import Denied
 from core.workspace import Workspace, ordinary_path
 from dashboard.server import DashboardServer
@@ -28,16 +27,10 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         self.ui._win.authority = self.authority
         self.ui.muted = True
         self.ui.review = AsyncMock(return_value=False)
-        stubs = {name:MagicMock() for name in ("google","google.genai","ui","sounddevice")}
-        stubs["google"].genai = stubs["google.genai"]
-        stubs["google.genai"].types.FunctionResponse.side_effect = lambda **kwargs: SimpleNamespace(**kwargs)
-        spec = importlib.util.spec_from_file_location("fixture_main",ROOT/"main.py")
-        module = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules,stubs):
-            spec.loader.exec_module(module)
-        self.module = module
-        with patch.object(Workspace,"for_user",return_value=self.shelf):
-            self.live = module.UltronLive(self.ui)
+        from core.live import UltronLive
+
+        self.provider = MagicMock()
+        self.live = UltronLive(self.ui, provider=self.provider, workspace=self.shelf)
         self.desktop = object()
         self.live.session = self.desktop
 
@@ -103,30 +96,27 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         seen = asyncio.Event()
         session = AsyncMock()
         session.send_client_content.side_effect = lambda **kwargs:seen.set()
-        config = {}
+        closed = asyncio.Event()
         @asynccontextmanager
-        async def connect(**kwargs):
-            config.update(kwargs["config"])
-            yield session
+        async def connect():
+            try:
+                yield session
+            finally:
+                closed.set()
         async def responses():
             await asyncio.Event().wait()
             yield
         session.receive = responses
-        client = MagicMock()
-        client.aio.live.connect = connect
-        client.aio.aclose = AsyncMock()
+        self.provider.phone = connect
         q = asyncio.Queue()
         await q.put(("chat","inert remote input"))
-        with patch.object(self.module, "_get_api_key",return_value="fixture"), patch.object(
-                self.module.genai,"Client",return_value=client):
-            worker = asyncio.create_task(self.live._remote_conversation(q.get,AsyncMock()))
-            await asyncio.wait_for(seen.wait(),1)
-            worker.cancel()
-            await asyncio.gather(worker,return_exceptions=True)
-        self.assertNotIn("tools",config)
-        self.assertNotIn("inert remote input",str(config))
+        worker = asyncio.create_task(self.live._remote_conversation(q.get,AsyncMock()))
+        await asyncio.wait_for(seen.wait(),1)
+        worker.cancel()
+        await asyncio.gather(worker,return_exceptions=True)
+        self.assertTrue(closed.is_set())
+        self.provider.desktop.assert_not_called()
         self.assertIs(self.live.session,self.desktop)
-        client.aio.aclose.assert_awaited_once()
 
     async def test_scoped_trash_restore_and_stale_approval(self):
         self.shelf.add("desktop","draft.txt",b"original")
@@ -173,24 +163,21 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def connect(**kwargs):
             yield session
-        client = MagicMock()
-        client.aio.live.connect = connect
-        client.aio.aclose = AsyncMock()
+        self.provider.phone = connect
         reply = AsyncMock()
-        with patch.object(self.module,"_get_api_key",return_value="dummy"), patch.object(self.module.genai,"Client",return_value=client):
-            await asyncio.wait_for(self.live._remote_conversation(asyncio.Queue().get,reply),1)
+        await asyncio.wait_for(self.live._remote_conversation(asyncio.Queue().get,reply),1)
         self.assertEqual([call.args[0] for call in reply.await_args_list],[b"\x00\x00","Hello world"])
 
     async def test_review_switch_failure_preserves_loopback(self):
         old = DashboardServer()
-        self.live._dashboard = old
+        self.live._services.dashboard = old
         previous = asyncio.create_task(asyncio.sleep(3600))
-        self.live._server_task = previous
+        self.live._services.task = previous
         try:
             with patch.object(DashboardServer,"serve",AsyncMock(side_effect=OSError("bind"))):
                 with self.assertRaises(OSError):
-                    await self.live._switch_dashboard("192.168.1.2","192.168.1.3",authority=self.authority)
-            self.assertIs(self.live._dashboard,old)
+                    await self.live._services.switch("192.168.1.2","192.168.1.3",authority=self.authority)
+            self.assertIs(self.live._services.dashboard,old)
             self.assertFalse(previous.done())
         finally:
             previous.cancel()
@@ -214,7 +201,7 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.tool("file_processor",args),{"untrusted_document":"inert"})
 
     async def test_grouped_connection_failure_resets_backoff(self):
-        failure = ExceptionGroup("synthetic", [self.module.ApiKeyMissing("dummy")])
+        failure = ExceptionGroup("synthetic", [ApiKeyMissing("dummy")])
         self.live._conn_backoff = 48
         def reconfigure():
             self.live.policy.stop()
@@ -231,8 +218,8 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Saved",await self.tool("save_memory",{"name":"name","content":value}))
         self.assertIn("first", self.ui.review.await_args.args[0])
         self.assertEqual(self.shelf.read("memory","name"),b"second")
-        leaf = self.module.ApiKeyMissing()
-        self.assertEqual(list(self.module.exception_leaves(ExceptionGroup("outer",[ExceptionGroup("inner",[leaf])]))),[leaf])
+        leaf = ApiKeyMissing()
+        self.assertEqual(list(exception_leaves(ExceptionGroup("outer",[ExceptionGroup("inner",[leaf])]))),[leaf])
 
 
 class TransportTests(unittest.TestCase):
@@ -280,9 +267,15 @@ class TransportTests(unittest.TestCase):
             real.mkdir()
             data = real/"fixture"
             data.write_bytes(b"dummy")
-            (root/"link").symlink_to(real,target_is_directory=True)
-            with self.assertRaises(PermissionError):
-                ordinary_path(root/"link/fixture",file=True)
+            link = root/"link"
+            try:
+                link.symlink_to(real,target_is_directory=True)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+            else:
+                with self.assertRaises(PermissionError):
+                    ordinary_path(link/"fixture",file=True)
             os.link(data,root/"alias")
             with self.assertRaises(PermissionError):
                 ordinary_path(data,file=True)

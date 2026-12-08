@@ -44,7 +44,7 @@ except ImportError:
     _WEBENGINE_OK = False
 
 from PyQt6.QtCore import (
-    Qt, QUrl, pyqtSignal, QCoreApplication, QTimer,
+    Qt, QUrl, pyqtSignal, QCoreApplication, QEventLoop, QTimer,
 )
 from PyQt6.QtGui import (
     QColor, QPalette, QSurfaceFormat, QPixmap,
@@ -102,7 +102,8 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 BASE_DIR   = _base_dir()
-from memory.config_manager import load_api_keys as _read_full_config, get_gemini_key, save_api_keys as _write_api_key
+from memory.config_manager import get_gemini_key, save_api_keys as _write_api_key
+from core.settings import load_desktop_settings
 
 _PLACEHOLDER_KEY = "YOUR_GEMINI_API_KEY_HERE"
 
@@ -321,14 +322,29 @@ class UltronWebWindow(QMainWindow):
             bar.addAction(label, fn)
 
     def _call(self, action, *args):
-        if not self.controller or not self.controller._loop:
+        if not self.controller or getattr(self, "_managing", False):
             raise RuntimeError("Engine unavailable.")
-        future = asyncio.run_coroutine_threadsafe(self.controller.manage(action, *args, authority=self.authority), self.controller._loop)
+        future = self.controller.submit(self.controller.manage, action, *args, authority=self.authority)
+        self._managing = True
+        wait = QEventLoop(self)
+        timer = QTimer(wait)
+        timer.timeout.connect(lambda: wait.quit() if future.done() else None)
+        deadline = QTimer(wait)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(wait.quit)
+        timer.start(25)
+        deadline.start(7000)
         try:
-            return future.result(7)
-        except Exception:
-            future.cancel()
-            raise
+            if not future.done():
+                wait.exec()
+            return future.result(timeout=0)
+        finally:
+            timer.stop()
+            deadline.stop()
+            if not future.done():
+                future.cancel()
+            self._managing = False
+            wait.deleteLater()
 
     def _notice(self, text):
         box = QMessageBox(self)
@@ -568,8 +584,11 @@ class UltronWebWindow(QMainWindow):
             return
         buf = QBuffer()
         buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        if pix.save(buf, "JPEG", 75) and self.controller._loop:
-            asyncio.run_coroutine_threadsafe(self.controller.share_frame(session, bytes(buf.data()), self.authority), self.controller._loop)
+        if pix.save(buf, "JPEG", 75):
+            try:
+                self.controller.submit(self.controller.share_frame, session, bytes(buf.data()), self.authority)
+            except RuntimeError:
+                self._notice("Capture delivery unavailable.")
 
     def _privacy_status(self):
         self.privacy.setText(f" PC mic {'off' if self._muted else 'enabled'} · Camera off · Screen off ")
@@ -618,7 +637,7 @@ class UltronWebWindow(QMainWindow):
             except Exception:
                 self._credential_failure()
                 return
-            self._assistant_name = _read_full_config().get("assistant_name", "ULTRON") or "ULTRON"
+            self._assistant_name = load_desktop_settings().assistant_name
             self._ready = True
         else:
             QApplication.quit()

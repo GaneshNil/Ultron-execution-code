@@ -1,8 +1,9 @@
-from core.policy import OPERATIONS
+from core.tools import OPERATIONS
 
-TOOL_DECLARATIONS = [
-    {"name": name, "description": op.description, "parameters": {
-        "type": "OBJECT", "properties": {k: {"type": "STRING"} for k in op.fields},
-        "required": list(op.fields)}}
-    for name, op in OPERATIONS.items()
-]
+
+def declarations(registry=OPERATIONS):
+    return [{"name": name, "description": op.description, "parameters": op.input_schema}
+            for name, op in registry.items() if "desktop_model" in op.sources]
+
+
+TOOL_DECLARATIONS = declarations()

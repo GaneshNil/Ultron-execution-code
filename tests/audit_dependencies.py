@@ -1,4 +1,4 @@
-"""Check only the public package names and versions in the Windows lock against OSV."""
+"""Check only the public package names and versions in the source dependency locks against OSV."""
 import json
 from pathlib import Path
 import re
@@ -6,8 +6,10 @@ import urllib.request
 
 
 def main():
-    lock = Path(__file__).resolve().parents[1] / "requirements-win.lock"
-    packages = re.findall(r"^([\w.-]+)==([^\s]+)", lock.read_text(), re.M)
+    root = Path(__file__).resolve().parents[1]
+    locks = (root / "requirements-win.lock", root / "tests" / "requirements-ci.lock")
+    packages = sorted({package for lock in locks
+                       for package in re.findall(r"^([\w.-]+)==([^\s;]+)", lock.read_text(), re.M)})
     queries = [{"package": {"ecosystem": "PyPI", "name": name}, "version": version}
                for name, version in packages]
     request = urllib.request.Request("https://api.osv.dev/v1/querybatch",

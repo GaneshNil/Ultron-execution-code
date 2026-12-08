@@ -10,3 +10,5 @@ config/certs/
 *.p12
 .env
 memory/*.json
+
+.coverage

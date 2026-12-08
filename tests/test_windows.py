@@ -38,8 +38,15 @@ class NativeWindowsTests(unittest.TestCase):
                 _private_directory(Path(temp))
 
     def test_private_directory_and_tls_identity_reopen(self):
+        import win32api
+        import win32con
+        import win32security
         from core.workspace import _private_directory
         from dashboard.transport import tls_files
+
+        token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        if win32security.GetTokenInformation(token, win32security.TokenElevation):
+            self.skipTest("The real protected directory requires an ordinary Windows account")
         with TemporaryDirectory() as temp:
             root = _private_directory(Path(temp))
             self.assertEqual(_private_directory(Path(temp)),root)

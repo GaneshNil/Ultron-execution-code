@@ -149,6 +149,12 @@ class Workspace:
             return self._db.execute(sql + (" WHERE owner=?" if owner is not None else "") +
                                     " ORDER BY name", (owner,) if owner is not None else ()).fetchall()
 
+    def snapshot(self, owner):
+        """One consistent reader snapshot even if another connection writes."""
+        with self._lock:
+            return self._db.execute("SELECT name,data FROM files WHERE owner=? ORDER BY name",
+                                    (owner,)).fetchall()
+
     def read(self, owner, name):
         with self._lock:
             row = self._db.execute("SELECT data FROM files WHERE owner=? AND name=?",

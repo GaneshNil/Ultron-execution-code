@@ -1,0 +1,21 @@
+[tool.ruff]
+target-version = "py311"
+include = [
+    "main.py", "ULTRON_SETUP.py", "core/audio.py", "core/conversation.py",
+    "core/desktop_*.py", "core/errors.py", "core/live*.py", "core/policy.py",
+    "core/settings.py", "core/tool*.py", "core/windows_actions.py", "memory/contracts.py",
+]
+
+[tool.ruff.lint]
+select = ["E9", "F", "I"]
+
+[tool.coverage.run]
+branch = true
+source = ["core", "dashboard", "memory"]
+omit = [
+    "core/llm_client.py", "core/stt.py", "core/tts.py",
+    "memory/cmr_manager.py", "memory/reminder_manager.py",
+]
+
+[tool.coverage.report]
+show_missing = true
