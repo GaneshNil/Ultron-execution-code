@@ -41,7 +41,10 @@ def main():
         except Exception:
             raise SystemExit("Protected audit storage unavailable. Start ULTRON as a standard user.") from None
 
-        ui = UltronUI("face.png")
+        try:
+            ui = UltronUI("face.png")
+        except OSError:
+            raise SystemExit("Protected HUD storage unavailable. See docs/WINDOWS_SETUP.md.") from None
         try:
             workspace = Workspace.for_user()
         except Exception:
@@ -73,6 +76,8 @@ def main():
             worker.join(timeout=4)
             if worker.is_alive():
                 audit("timeout", "desktop", "runtime_shutdown", 0)
+            else:
+                ui.dispose()
 
 
 if __name__ == "__main__":

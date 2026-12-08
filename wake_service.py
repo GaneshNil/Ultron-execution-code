@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+from core.instance import microphone_slot
+
 # ── Configuration ─────────────────────────────────────────────────────────────
 WAKE_PHRASES = [
     "wake up ultron",
@@ -117,7 +119,19 @@ def main():
 
     if input("Send wake-listener microphone samples to Google Speech until stopped? Type LISTEN: ").strip() != "LISTEN":
         return
+    if _is_ultron_running():
+        _log("ULTRON is already running. Use the desktop microphone control.")
+        return
+    with microphone_slot() as available:
+        if not available:
+            _log("The microphone is already managed by another ULTRON session.")
+            return
+        _listen_for_wake_word(sr)
+
+
+def _listen_for_wake_word(sr):
     recognizer = sr.Recognizer()
+    recognizer.operation_timeout = 5
     recognizer.energy_threshold = 300       # sensitivity (lower = more sensitive)
     recognizer.dynamic_energy_threshold = True
     recognizer.pause_threshold = 0.8

@@ -1,6 +1,6 @@
 # Phase 1 permissions
 
-The exact tool names, string fields, timeout and descriptions live in `core/policy.py::OPERATIONS`. Declarations are generated from that table. Unknown names, unknown fields, unsupported values and missing scopes fail closed. Unsupported legacy entry points fail before reaching their original handlers.
+The exact tool names, string fields, timeout and descriptions live in `core/tools.py::OPERATIONS`. Declarations are generated from that table. Unknown names, unknown fields, unsupported values and missing scopes fail closed. Unsupported legacy entry points fail before reaching their original handlers.
 
 | Risk | Active authority and scope |
 |---|---|
@@ -12,9 +12,11 @@ The exact tool names, string fields, timeout and descriptions live in `core/poli
 
 Model approvals expire after 45 seconds, are consumed on attempted use and are invalidated by session teardown and emergency stop. Read approvals bind the selected bytes by SHA-256. Workspace rows are namespaced and case-insensitive. Draft APIs retain earlier public names as compatibility aliases. The native Workspace picker lists files without putting the entire file inventory into a Gemini conversation.
 
+The desktop Command box can run exact typed commands such as `open calculator`, `open notepad`, `volume up`, `volume down`, `mute volume`, `open wikipedia`, `search Google for AI news today` and `search YouTube for Python tutorials`. These commands use the native policy and Windows adapters. Explicit search terms go directly to the named site through the default browser. Spoken requests and text interpreted by Gemini continue to use the model approval rules.
+
 Phone capability selection occurs in the native pairing dialog. Status, chat, microphone and files have distinct checks. Pending uploads bind device, digest, byte count and filename, with a post-dialog session check. Revocation invalidates proofs, sockets and pending provider input. Emergency stop latches until restart, cancels Live and phone work, invalidates grants and closes capture. A launched application, transmitted frame, committed write or accepted external handoff may already have taken effect. A timeout does not undo a Windows handoff.
 
-Audit records contain timestamp, correlation ID, source, fixed operation, risk and outcome. On Windows they rotate under the private application directory. Conversation text appears in the appropriate device UI. Filenames, tool arguments, PINs, secrets and media are excluded from security logs.
+Audit records contain timestamp, correlation ID, source, fixed operation, risk and outcome. On Windows, the application keeps the active 256 KiB file and up to two rotated copies under the private application directory. The retention limit is size-based. Conversation text appears in the appropriate device UI. Filenames, tool arguments, PINs, secrets and media are excluded from security logs.
 
 ## Phase 2 registry contract
 

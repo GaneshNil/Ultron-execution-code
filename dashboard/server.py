@@ -20,6 +20,7 @@ from dashboard.transport import private_ipv4, tls_files
 
 STATIC = Path(__file__).parent / "static"
 PORT = 8000
+MAX_QUEUED_INPUT = 32
 CAPS = frozenset({"status", "chat", "microphone", "files"})
 COOKIE = "ultron_session"
 CSP = ("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
@@ -36,8 +37,10 @@ class Device:
     seen: float
     sockets: dict = field(default_factory=dict)
     rates: dict = field(default_factory=dict)
-    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(32))
+    # Reserve a slot for the server's microphone-end marker.
+    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(MAX_QUEUED_INPUT + 1))
     worker: asyncio.Task | None = None
+    mic_delivered: bool = False
 
 
 class DashboardServer:
@@ -210,7 +213,7 @@ class DashboardServer:
             if type(value) is not bytes or not 0 < len(value) <= 8192 or len(value) % 2:
                 raise HTTPException(422)
             self._rate(dev, cap, 60)
-        if dev.queue.full():
+        if dev.queue.qsize() >= MAX_QUEUED_INPUT:
             raise HTTPException(429)
         dev.queue.put_nowait((cap, value))
         if dev.worker is None or dev.worker.done():
@@ -218,10 +221,13 @@ class DashboardServer:
 
     async def _remote(self, token, dev):
         async def next_item():
-            cap, value = await dev.queue.get()
+            kind, value = await dev.queue.get()
+            cap = "microphone" if kind == "microphone_end" else kind
             if not self._valid(token, cap):
                 raise PermissionError()
-            return cap, value
+            if cap == "microphone":
+                dev.mic_delivered = kind == "microphone"
+            return kind, value
 
         async def reply(text):
             ws = dev.sockets.get("status")
@@ -240,6 +246,22 @@ class DashboardServer:
         except Exception:
             audit("failed", "dashboard", "conversation", 2, dev.id)
             await reply("Conversation unavailable.")
+        finally:
+            dev.mic_delivered = False
+            while not dev.queue.empty():
+                dev.queue.get_nowait()
+
+    def _end_microphone(self, token, dev):
+        keep = []
+        while not dev.queue.empty():
+            item = dev.queue.get_nowait()
+            if item[0] != "microphone":
+                keep.append(item)
+        if dev.mic_delivered and self._valid(token, "microphone") and (
+                not keep or keep[0][0] != "microphone_end"):
+            dev.queue.put_nowait(("microphone_end", None))
+        for item in keep:
+            dev.queue.put_nowait(item)
 
     async def broadcast(self, msg):
         # Desktop transcripts and memory never enter a remote conversation.
@@ -251,12 +273,20 @@ class DashboardServer:
             return
         else:
             payload = {"type": "state", "state": state}
-        for token, dev in list(self.devices.items()):
-            if self._valid(token, "status") and (ws := dev.sockets.get("status")):
-                try:
-                    await asyncio.wait_for(ws.send_json(payload), 1)
-                except (OSError, RuntimeError, TimeoutError):
-                    pass
+        async with asyncio.TaskGroup() as deliveries:
+            for token, dev in self.devices.items():
+                if ws := dev.sockets.get("status"):
+                    deliveries.create_task(self._send_status(token, ws, payload))
+
+    async def _send_status(self, token, ws, payload):
+        dev = self._valid(token, "status")
+        if dev is None or dev.sockets.get("status") is not ws:
+            return
+        try:
+            async with asyncio.timeout(1):
+                await ws.send_json(payload)
+        except (OSError, RuntimeError, WebSocketDisconnect, TimeoutError):
+            pass
 
     async def _socket(self, ws, cap):
         token = ws.cookies.get(COOKIE, "")
@@ -292,6 +322,8 @@ class DashboardServer:
             pass
         finally:
             dev.sockets.pop(cap, None)
+            if cap == "microphone":
+                self._end_microphone(token, dev)
 
     def _build_app(self):
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

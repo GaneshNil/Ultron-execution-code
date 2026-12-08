@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from typing import Protocol
 
+from core.audio import INPUT_MIME
 from core.policy import audit
 from memory.config_manager import get_gemini_key
 
@@ -59,7 +60,13 @@ class _GeminiSession:
         await self._session.send_client_content(turns=turns, turn_complete=turn_complete)
 
     async def send_realtime_input(self, *, media):
-        await self._session.send_realtime_input(media=media)
+        mime = media.get("mime_type")
+        if mime == INPUT_MIME:
+            await self._session.send_realtime_input(audio=media)
+        elif mime == "image/jpeg":
+            await self._session.send_realtime_input(video=media)
+        else:
+            raise LiveProtocolError("Unsupported realtime input format.")
 
     async def end_audio(self):
         await self._session.send_realtime_input(audio_stream_end=True)
@@ -134,16 +141,21 @@ def exception_leaves(error):
         yield error
 
 
+def _status_code(error):
+    code = getattr(error, "code", None)
+    return code if code is not None else getattr(getattr(error, "response", None), "status_code", None)
+
+
 def classify_failure(error):
     leaves = tuple(exception_leaves(error))
     if any(isinstance(ex, ApiKeyMissing) or getattr(ex, "reason", "") == "API_KEY_INVALID"
-           or getattr(ex, "code", None) == 401
+           or _status_code(ex) == 401
            or "API key not valid" in str(ex) for ex in leaves):
         return "credential"
-    if any(isinstance(ex, ModelUnavailable) or getattr(ex, "code", None) == 404
+    if any(isinstance(ex, ModelUnavailable) or _status_code(ex) == 404
            or getattr(ex, "status", None) == "NOT_FOUND" for ex in leaves):
         return "model"
-    if any(getattr(ex, "code", None) == 429 or getattr(ex, "status", None) == "RESOURCE_EXHAUSTED"
+    if any(_status_code(ex) == 429 or getattr(ex, "status", None) == "RESOURCE_EXHAUSTED"
            or getattr(getattr(ex, "rcvd", None), "code", None) == 1013 for ex in leaves):
         return "rate_limit"
     if any(isinstance(ex, LiveProtocolError) for ex in leaves):

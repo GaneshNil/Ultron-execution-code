@@ -2,6 +2,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 .ultron_setup_complete
+.ultron_setup.lock
 config/api_keys.json
 config/*.lock
 config/certs/

@@ -5,10 +5,24 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI and ACL APIs required")
 class NativeWindowsTests(unittest.TestCase):
+    def test_microphone_slot_is_held_until_capture_exits(self):
+        from core.instance import microphone_slot
+
+        with patch("core.instance.mutex_name", return_value=f"Local\\ULTRON-Fixture-{uuid4()}"):
+            with self.assertRaisesRegex(RuntimeError, "fixture driver failure"):
+                with microphone_slot() as first:
+                    self.assertTrue(first)
+                    with microphone_slot() as competing:
+                        self.assertFalse(competing)
+                    raise RuntimeError("fixture driver failure")
+            with microphone_slot() as reopened:
+                self.assertTrue(reopened)
+
     def test_user_instance_mutex(self):
         from core.instance import acquire
         with patch("core.instance.mutex_name",return_value=r"Local\ULTRON-Synthetic-Test"):

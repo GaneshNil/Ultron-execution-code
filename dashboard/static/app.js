@@ -88,17 +88,39 @@ function playEmergencySiren() {
 }
 
 // --- OPTIMIZED PERSISTENT REMINDER MATRIX & ALARM ENGINE ---
+let reminderStorageError;
+
 function loadReminders() {
   try {
     const saved = localStorage.getItem('ultron_reminders');
-    reminders = saved ? JSON.parse(saved) : [];
-  } catch (e) {
+    const entries = saved == null ? [] : JSON.parse(saved);
+    if (!Array.isArray(entries)) throw Error('Invalid reminder list');
+    reminders = entries.filter(r => r && typeof r.title === 'string' &&
+      typeof r.time === 'string' && Number.isFinite(Date.parse(r.time)) &&
+      (r.done === undefined || typeof r.done === 'boolean'));
+    if (reminders.length === entries.length) return;
+  } catch {
     reminders = [];
   }
+  reminderStorageError = 'Saved reminders could not be read. Existing data was preserved.';
 }
 
-function saveRemindersToStorage() {
-  localStorage.setItem('ultron_reminders', JSON.stringify(reminders));
+function saveRemindersToStorage(next) {
+  if (!reminderStorageError) {
+    try {
+      localStorage.setItem('ultron_reminders', JSON.stringify(next));
+    } catch {
+      reminderStorageError = 'Could not save the change in this browser. Reload to retry.';
+      renderReminders();
+    }
+  }
+  if (reminderStorageError) {
+    showToast('REMINDER STORAGE', reminderStorageError);
+    return false;
+  }
+  reminders = next;
+  renderReminders();
+  return true;
 }
 
 let remFilter = 'all';
@@ -113,16 +135,15 @@ window.setRemFilter = (f) => {
 window.addQuickReminder = (title, minutes) => {
   const dt = new Date(Date.now() + minutes * 60000);
   const localIso = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-  reminders.push({
+  const reminder = {
     id: Date.now(),
     title,
     time: localIso,
     prio: 'med',
     cat: 'Personal',
     done: false
-  });
-  saveRemindersToStorage();
-  renderReminders();
+  };
+  if (!saveRemindersToStorage([...reminders, reminder])) return;
   showToast('QUICK REMINDER SET', `${title} in ${minutes} minutes.`);
 };
 
@@ -138,18 +159,20 @@ window.saveNewReminder = () => {
     timeVal = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   }
 
-  reminders.push({
+  if (!Number.isFinite(Date.parse(timeVal))) {
+    return showToast('REMINDER ERROR', 'Please enter a valid date and time.');
+  }
+  const reminder = {
     id: Date.now(),
     title,
     time: timeVal,
     prio: $('rem-prio-select').value || 'med',
     cat: $('rem-cat-select').value || 'Personal',
     done: false
-  });
+  };
 
+  if (!saveRemindersToStorage([...reminders, reminder])) return;
   titleInput.value = '';
-  saveRemindersToStorage();
-  renderReminders();
   showToast('REMINDER SAVED', `"${title}" registered.`);
 };
 
@@ -159,27 +182,38 @@ window.renderReminders = () => {
 
   const prioBadges = { high: '🔴 HIGH', med: '🟡 MED', low: '🔵 LOW' };
 
-  let filtered = reminders.filter(r => {
+  const filtered = [...reminders.entries()].filter(([, r]) => {
     if (remFilter === 'active') return !r.done;
     if (remFilter === 'high') return r.prio === 'high' && !r.done;
     if (remFilter === 'done') return r.done;
     return true;
   });
+  const activeCount = reminders.filter(r => !r.done).length;
+  const remBtn = $('reminders-badge');
+  if (remBtn) {
+    remBtn.textContent = reminderStorageError ? 'Reminders unavailable' :
+      activeCount > 0 ? `Reminders (${activeCount})` : 'Reminders';
+  }
+  if (reminderStorageError && !filtered.length) {
+    container.textContent = reminderStorageError;
+    return;
+  }
 
   if (filtered.length === 0) {
     container.innerHTML = '<div style="color:var(--m);padding:14px;text-align:center">No reminders found in this view.</div>';
     return;
   }
 
-  container.innerHTML = filtered.map((r) => {
-    const origIndex = reminders.findIndex(x => x.id === r.id);
+  container.innerHTML = filtered.map(([origIndex, r]) => {
+    const priority = typeof r.prio === 'string' && Object.hasOwn(prioBadges, r.prio) ? prioBadges[r.prio] : 'MED';
+    const category = typeof r.cat === 'string' ? r.cat : 'Personal';
     const dateFormatted = new Date(r.time).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
     return `
       <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,94,103,.15);${r.done ? 'opacity:0.5;text-decoration:line-through' : ''}">
         <div>
           <strong style="color:var(--h);font-size:11px">${esc(r.title)}</strong>
-          <span style="font-size:9px;margin-left:6px;padding:1px 4px;border:1px solid var(--l);border-radius:2px">${prioBadges[r.prio] || 'MED'}</span>
-          <span style="font-size:9px;margin-left:4px;color:var(--m)">[${esc(r.cat)}]</span>
+          <span style="font-size:9px;margin-left:6px;padding:1px 4px;border:1px solid var(--l);border-radius:2px">${priority}</span>
+          <span style="font-size:9px;margin-left:4px;color:var(--m)">[${esc(category)}]</span>
           <br><span style="font-size:10px;color:var(--m)">📅 ${dateFormatted}</span>
         </div>
         <div style="display:flex;gap:4px">
@@ -191,33 +225,29 @@ window.renderReminders = () => {
     `;
   }).join('');
 
-  const activeCount = reminders.filter(r => !r.done).length;
-  const remBtn = $('reminders-badge');
-  if (remBtn) remBtn.textContent = activeCount > 0 ? `Reminders (${activeCount})` : 'Reminders';
 };
 
 window.snoozeReminder = (idx, mins) => {
   if (!reminders[idx]) return;
   const curr = new Date(reminders[idx].time).getTime() || Date.now();
   const newTime = new Date(curr + mins * 60000);
-  reminders[idx].time = new Date(newTime.getTime() - newTime.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-  reminders[idx].done = false;
-  saveRemindersToStorage();
-  renderReminders();
+  const time = new Date(newTime.getTime() - newTime.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const next = reminders.slice();
+  next[idx] = {...next[idx], time, done: false};
+  if (!saveRemindersToStorage(next)) return;
   showToast('REMINDER SNOOZED', `"${reminders[idx].title}" snoozed for ${mins} mins.`);
 };
 
 window.toggleReminderDone = (idx) => {
   if (!reminders[idx]) return;
-  reminders[idx].done = !reminders[idx].done;
-  saveRemindersToStorage();
-  renderReminders();
+  const next = reminders.slice();
+  next[idx] = {...next[idx], done: !next[idx].done};
+  saveRemindersToStorage(next);
 };
 
 window.deleteReminder = (idx) => {
-  reminders.splice(idx, 1);
-  saveRemindersToStorage();
-  renderReminders();
+  if (!reminders[idx]) return;
+  if (!saveRemindersToStorage(reminders.filter((_, index) => index !== idx))) return;
   showToast('REMINDER DELETED', 'Reminder removed.');
 };
 
@@ -244,21 +274,18 @@ function playReminderChime() {
 }
 
 function checkActiveReminders() {
+  if (reminderStorageError) return;
   const nowMs = Date.now();
-  reminders.forEach(r => {
-    if (!r.done && r.time) {
-      const remTimeMs = new Date(r.time).getTime();
-      if (remTimeMs > 0 && nowMs >= remTimeMs) {
-        r.done = true;
-        saveRemindersToStorage();
-        renderReminders();
-        playReminderChime();
-        speakUltronEmergency(`Attention! Reminder alert: ${r.title}`);
-        showToast('⏰ REMINDER ALERT!', r.title);
-        addMemoryLog(`REMINDER TRIGGERED: ${r.title}`);
-      }
-    }
-  });
+  const due = reminders.filter(r => !r.done && Date.parse(r.time) <= nowMs);
+  if (!due.length) return;
+  const dueSet = new Set(due);
+  if (!saveRemindersToStorage(reminders.map(r => dueSet.has(r) ? {...r, done: true} : r))) return;
+  for (const r of due) {
+    playReminderChime();
+    speakUltronEmergency(`Attention! Reminder alert: ${r.title}`);
+    showToast('⏰ REMINDER ALERT!', r.title);
+    addMemoryLog(`REMINDER TRIGGERED: ${r.title}`);
+  }
 }
 setInterval(checkActiveReminders, 4000);
 

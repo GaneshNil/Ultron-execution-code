@@ -104,14 +104,21 @@ class ProviderTests(IsolatedAsyncioTestCase):
             async with provider.desktop("desktop-only marker", declarations()) as desktop:
                 response = SimpleNamespace(id="fixture", name="system_status", response={"result": "ok"})
                 await desktop.send_tool_response(function_responses=[response])
+                pcm = {"mime_type": "audio/pcm;rate=16000", "data": b"\x00\x00"}
+                frame = {"mime_type": "image/jpeg", "data": b"fixture"}
+                await desktop.send_realtime_input(media=pcm)
+                await desktop.send_realtime_input(media=frame)
             with self.assertRaisesRegex(RuntimeError, "fixture"):
-                async with provider.phone():
+                async with provider.phone() as phone:
+                    await phone.end_audio()
                     raise RuntimeError("fixture")
         self.assertIn("tools", snapshots[0])
         self.assertNotIn("tools", snapshots[1])
         self.assertNotIn("desktop-only marker", str(snapshots[1]))
         self.assertEqual(client.aio.aclose.await_count, 2)
         self.assertEqual(session.send_tool_response.await_args.kwargs["function_responses"][0].id, "fixture")
+        self.assertEqual([item.kwargs for item in session.send_realtime_input.await_args_list],
+                         [{"audio": pcm}, {"video": frame}, {"audio_stream_end": True}])
 
 
 class LifecycleTests(IsolatedAsyncioTestCase):
@@ -237,13 +244,22 @@ class LifecycleTests(IsolatedAsyncioTestCase):
         self.assertEqual(closed, ["127.0.0.1", "192.168.1.2"])
 
     async def test_audio_bounds_and_interrupt(self):
-        states = []
-        audio = SessionAudio(muted=lambda: True, stopped=lambda: False, state=states.append)
-        audio.add_playback(b"\x00\x00" * 100000)
-        self.assertEqual(audio.playback.qsize(), audio.playback.maxsize)
-        audio.interrupt()
-        audio.add_playback(b"\x00\x00")
-        self.assertTrue(audio.playback.empty())
+        for action in ("interrupt", "disable_playback"):
+            with self.subTest(action=action):
+                audio = SessionAudio(muted=lambda: True, stopped=lambda: False, state=lambda _: None)
+                producer = asyncio.create_task(audio.add_playback(bytes(200000)))
+                await asyncio.sleep(0)
+                self.assertEqual(audio.playback.qsize(), audio.playback.maxsize)
+                self.assertFalse(producer.done())
+                getattr(audio, action)()
+                await audio.add_playback(bytes(2))
+                if action == "interrupt":
+                    audio.finish_turn()
+                    await audio.add_playback(b"\x01\x02")
+                await asyncio.wait_for(producer, 1)
+                if action == "interrupt":
+                    self.assertEqual(audio.playback.get_nowait(), b"\x01\x02")
+                self.assertTrue(audio.playback.empty())
 
     async def test_failed_playback_does_not_misreport_or_leak_stream(self):
         driver = MagicMock()
@@ -251,7 +267,7 @@ class LifecycleTests(IsolatedAsyncioTestCase):
         stream.__enter__.return_value.write.side_effect = RuntimeError("synthetic stream failure")
         states = []
         audio = SessionAudio(muted=lambda: False, stopped=lambda: False, state=states.append, device=driver)
-        audio.add_playback(b"\x00\x00")
+        await audio.add_playback(b"\x00\x00")
         with self.assertRaises(RuntimeError):
             await audio.play()
         stream.__exit__.assert_called_once()
@@ -259,6 +275,46 @@ class LifecycleTests(IsolatedAsyncioTestCase):
 
 
 class SetupTests(TestCase):
+    @staticmethod
+    def _make_existing_environment(root):
+        env = root / ".venv"
+        (env / "Scripts").mkdir(parents=True)
+        (env / "Scripts" / "python.exe").touch()
+        (env / "pyvenv.cfg").write_text("include-system-site-packages = false\nversion = 3.11.18\n")
+
+    def test_competing_setup_cannot_start_a_second_install(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / setup.LOCK).write_text("# synthetic lock", encoding="utf-8")
+            self._make_existing_environment(root)
+            started = MagicMock()
+
+            def run(args, **kwargs):
+                if "install" in args:
+                    with self.assertRaises(ValueError):
+                        setup.install(root, run=started)
+
+            setup.install(root, run=run)
+            started.assert_not_called()
+            self.assertTrue((root / setup.MARKER).is_file())
+
+    def test_installer_uses_one_snapshot_of_the_lock(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            requirements = root / setup.LOCK
+            requirements.write_bytes(b"# first version")
+            self._make_existing_environment(root)
+
+            def run(args, **kwargs):
+                if "install" in args:
+                    requirements.write_bytes(b"# edited during setup")
+                    effective_lock = Path(args[args.index("-r") + 1])
+                    self.assertEqual(effective_lock.read_bytes(), b"# first version")
+
+            with self.assertRaisesRegex(ValueError, "requirements changed"):
+                setup.install(root, run=run)
+            self.assertFalse((root / setup.MARKER).exists())
+
     def test_marker_written_only_after_hashed_install_and_environment_check(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

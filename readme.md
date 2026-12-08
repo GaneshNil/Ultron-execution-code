@@ -1,6 +1,6 @@
 # ULTRON desktop assistant
 
-ULTRON uses Gemini Live for voice and text, a PyQt6 HUD for local control, and a separately paired phone dashboard. This checkout includes the Phase 2 architecture and review fixes. Windows 11 privileged use is **NO-GO** pending native acceptance tests. [Phase 2 handover](docs/PHASE_02_HANDOVER.md)
+ULTRON uses Gemini Live for voice and text, a PyQt6 HUD for local control, and a separately paired phone dashboard. This Windows 11 checkout is suitable for controlled testing. **Stable release is not ready.** [Release readiness](docs/RELEASE_READINESS_REPORT.md)
 
 ## Windows setup for controlled testing
 
@@ -12,4 +12,4 @@ ULTRON uses Gemini Live for voice and text, a PyQt6 HUD for local control, and a
 
 Generated projects and uploaded files stay in a bounded workspace. Use **Workspace** to preview, share, trash or restore a file. The feature matrix lists supported controls, restricted adapters and outstanding verification. [Feature status](docs/FEATURE_STATUS_MATRIX.md)
 
-Phase 2 adds a modular runtime and a hash-checked installation marker. Run the explicit setup again after upgrading from Phase 1. [Architecture](docs/ARCHITECTURE.md) · [Windows setup](docs/WINDOWS_SETUP.md) · [Phase 2 handover](docs/PHASE_02_HANDOVER.md)
+Run setup again after changing the Windows wheel lock. Native HUD reminders survive a normal restart and use a protected per-user profile. Phone dashboard reminders remain in that browser's origin storage. [Architecture](docs/ARCHITECTURE.md) · [Windows setup](docs/WINDOWS_SETUP.md) · [Final handover](docs/PHASE_04_HANDOVER.md)

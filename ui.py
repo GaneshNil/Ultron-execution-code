@@ -13,15 +13,12 @@ from pathlib import Path
 # ULTRON WebEngine Anti-Flicker Environment Configuration
 # MUST be set BEFORE importing PyQt6 modules or creating QApplication!
 # ─────────────────────────────────────────────────────────────────────────────
-os.environ["QTWEBENGINE_DISABLE_NO_SANDBOX"] = "1"
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
 os.environ["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "PassThrough"
 
 _ui_chrome_flags = [
     "--enable-gpu-rasterization",
     "--enable-accelerated-2d-canvas",
-    "--ignore-gpu-blocklist",
-    "--disable-gpu-driver-bug-workarounds",
 ]
 _render_mode = os.environ.get("ULTRON_RENDER_MODE", "auto").lower()
 if _render_mode == "software":
@@ -38,6 +35,8 @@ if "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ:
 
 try:
     from PyQt6.QtWebEngineCore import (
+        QWebEnginePage,
+        QWebEngineProfile,
         QWebEngineSettings,
         QWebEngineUrlRequestInterceptor,
     )
@@ -48,6 +47,7 @@ except ImportError:
 
 from PyQt6.QtCore import (
     QCoreApplication,
+    QEvent,
     QEventLoop,
     Qt,
     QTimer,
@@ -86,14 +86,10 @@ def _setup_qt_environment():
         return
     _qt_env_initialized = True
 
-    os.environ["QTWEBENGINE_DISABLE_NO_SANDBOX"] = "1"
-
     chrome_switches = [
         "--enable-gpu-rasterization",
         "--enable-accelerated-2d-canvas",
         "--enable-zero-copy",
-        "--ignore-gpu-blocklist",
-        "--disable-gpu-driver-bug-workarounds",
         "--disable-direct-composition",
     ]
     for switch in chrome_switches:
@@ -126,6 +122,7 @@ def _base_dir() -> Path:
 
 BASE_DIR   = _base_dir()
 from core.settings import load_desktop_settings
+from core.workspace import ordinary_path, private_root
 from memory.config_manager import get_gemini_key
 from memory.config_manager import save_api_keys as _write_api_key
 
@@ -271,6 +268,12 @@ class UltronWebWindow(QMainWindow):
 
         if _WEBENGINE_OK:
             self._web = QWebEngineView(self)
+            if sys.platform == "win32":
+                profile = QWebEngineProfile("ULTRON-HUD", self)
+                profile.setPersistentStoragePath(str(ordinary_path(private_root() / "hud")))
+                profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+                profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+                self._web.setPage(QWebEnginePage(profile, self._web))
             if hasattr(self._web, "page") and self._web.page():
                 self._web.page().setBackgroundColor(QColor("#020510"))
                 if hasattr(self._web.page(), "renderProcessTerminated"):
@@ -718,6 +721,10 @@ class UltronUI:
     @property
     def authority(self):
         return self._win.authority
+
+    def dispose(self):
+        self._win.deleteLater()
+        QCoreApplication.sendPostedEvents(self._win, QEvent.Type.DeferredDelete)
 
     @property
     def ready(self):

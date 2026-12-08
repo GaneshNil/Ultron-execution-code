@@ -34,7 +34,7 @@ def load_memory() -> dict:
             ordinary_path(MEMORY_PATH, file=True)
             if not MEMORY_PATH.exists() or MEMORY_PATH.stat().st_size > 1024 * 1024:
                 return _empty_memory()
-            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 base = _empty_memory()
                 for key in base:
