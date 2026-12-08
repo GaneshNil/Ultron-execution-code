@@ -2,8 +2,10 @@
 import os
 import socket
 import threading
-from playwright.sync_api import sync_playwright
+
 import uvicorn
+from playwright.sync_api import sync_playwright
+
 from dashboard.server import DashboardServer
 
 

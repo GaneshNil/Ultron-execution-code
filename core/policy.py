@@ -4,12 +4,13 @@ import logging
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
 from types import MappingProxyType
 
-from core.errors import CapabilityUnavailable, Denied
+from core import windows_actions
+from core.errors import CapabilityUnavailable, Denied, ExecutionBusy
 from core.tools import OPERATIONS
 from core.workspace import filename
 
@@ -76,15 +77,30 @@ class Request:
     resource: str = ""
 
 
+@dataclass
+class Execution:
+    """A request's worker state. The policy lock protects claim and settlement."""
+
+    request_id: str
+    deadline: float
+    cancelled: threading.Event = field(default_factory=threading.Event, init=False)
+    started: bool = field(default=False, init=False)
+    finished: bool = field(default=False, init=False)
+    reported: bool = field(default=False, init=False)
+
+
 class Policy:
     def __init__(self, clock=time.monotonic, *, hud=None, registry=OPERATIONS, platform=None):
         self.__hud = hud if hud is not None else object()
         self.operations = MappingProxyType(dict(registry))
-        self._platform = platform
+        self.__native_authority = object()
+        self.__native_executor = windows_actions._NativeExecutor(self.__native_authority, platform)
         self.clock = clock
         self.stopped = threading.Event()
         self._lock = threading.RLock()
         self._pending = {}
+        self._active = {}
+        self._mutation = None
         self._approved = set()
         self._allow_low = False
 
@@ -97,7 +113,8 @@ class Policy:
         self._allow_low = bool(enabled)
         audit("configured", "hud", "low_risk", 1)
 
-    def prepare(self, name, args, workspace=None, *, source="desktop_model"):
+    def prepare(self, name, args, workspace=None, *, source="desktop_model", correlation=None):
+        correlation = correlation or secrets.token_urlsafe(18)
         with self._lock:
             try:
                 encoded = validate(name, args, self.operations)
@@ -106,13 +123,16 @@ class Policy:
                 if self.stopped.is_set():
                     raise Denied("Emergency stop is active.")
             except (Denied, ValueError):
-                audit("deny", "model", name if isinstance(name, str) and name in self.operations else "unknown", 4)
+                audit("deny", "model", name if isinstance(name, str) and name in self.operations else "unknown", 4, correlation)
                 raise
             self._expire()
-            if len(self._pending) >= 8:
+            op = self.operations[name]
+            if op.mutates and self._mutation is not None:
+                audit("busy", "model", name, op.risk, correlation)
+                raise ExecutionBusy("A previous action is still running. Wait for its outcome.")
+            if len(self._pending) + len(self._active) >= 8:
                 raise Denied("Too many pending requests.")
             resource = ""
-            op = self.operations[name]
             if op.resource_owner == "desktop" and workspace is None:
                 raise CapabilityUnavailable("Workspace unavailable.")
             if op.resource_owner and workspace is not None:
@@ -120,9 +140,9 @@ class Policy:
                     resource = sha256(workspace.read(op.resource_owner, args["name"])).hexdigest()
                 except FileNotFoundError:
                     if op.resource_owner == "desktop":
-                        audit("missing", "model", name, op.risk)
+                        audit("missing", "model", name, op.risk, correlation)
                         raise Denied("File not found in desktop workspace.") from None
-            req = Request(secrets.token_urlsafe(18), name, encoded, self.clock() + 45, resource)
+            req = Request(correlation, name, encoded, self.clock() + 45, resource)
             self._pending[req.id] = req
             audit("requested", "model", name, op.risk, req.id)
             return req
@@ -150,50 +170,92 @@ class Policy:
             self._pending.pop(key, None)
             self._approved.discard(key)
 
-    def execute(self, req, args, workspace):
-        # Claim once under the lock so a stalled OS handoff cannot block the stop button.
+    def abandon(self, request, execution, event):
+        """Revoke a queued claim or signal a running worker from the event loop."""
         with self._lock:
-            approved = req.id in self._approved
-            pending = self._pending.get(req.id)
-            self.discard(req.id)
-            if (pending != req or self.clock() >= req.expires or self.stopped.is_set()
-                    or req.encoded != validate(req.operation, args, self.operations)
-                    or self.needs_review(req) and not approved):
-                audit("deny", "model", req.operation if pending == req else "unknown", 4)
-                raise Denied("Request expired, changed or lacks local approval.")
-        args = json.loads(req.encoded)  # Execute the immutable preview, even if the caller mutates its dictionary.
-        op = req.operation
-        if self.stopped.is_set():
-            raise Denied("Emergency stop is active.")
+            if execution.finished:
+                return True, execution.started
+            if not execution.reported:
+                audit(event, "model", request.operation, self.operations[request.operation].risk, request.id)
+                execution.reported = True
+            execution.cancelled.set()
+            self.discard(request.id)
+            return False, execution.started
+
+    def execute(self, req, args, workspace, *, execution=None):
+        if execution is None:
+            execution = Execution(req.id, req.expires)
+        elif execution.request_id != req.id:
+            raise Denied("Invalid execution context.")
+
+        def before_effect():
+            if (execution.finished or execution.cancelled.is_set() or self.stopped.is_set()
+                    or self.clock() >= min(execution.deadline, req.expires)):
+                raise Denied("Execution was stopped or expired.")
+
+        spec = self.operations.get(req.operation)
+        claimed = False
+        outcome = "failed"
+        native_called = False
         try:
-            spec = self.operations[op]
+            # Reserve mutating work with the grant. Stop can still signal the worker
+            # because the lock is released before touching adapters or storage.
+            with self._lock:
+                approved = req.id in self._approved
+                pending = self._pending.get(req.id)
+                self.discard(req.id)
+                if (pending != req or req.encoded != validate(req.operation, args, self.operations)
+                        or self.needs_review(req) and not approved):
+                    audit("deny", "model", req.operation if pending == req else "unknown", 4, req.id)
+                    raise Denied("Request expired, changed or lacks local approval.")
+                before_effect()
+                if spec.mutates:
+                    if self._mutation is not None:
+                        audit("busy", "model", req.operation, spec.risk, req.id)
+                        raise ExecutionBusy("A previous action is still running. Wait for its outcome.")
+                    self._mutation = req.id
+                self._active[req.id] = execution
+                execution.started = claimed = True
+
+            payload = MappingProxyType(json.loads(req.encoded))
+
+            def native():
+                nonlocal native_called
+                if not spec.native_capability or native_called:
+                    raise Denied("Native action denied.")
+                native_called = True
+                return windows_actions.apply(req, payload, self.__native_authority,
+                                             executor=self.__native_executor, before_effect=before_effect)
+
+            before_effect()
             if spec.dependency == "workspace" and workspace is None:
                 raise CapabilityUnavailable("Workspace unavailable.")
-            result = spec.handler(workspace, req, args, self._execute_native)
+            result = spec.handler(workspace, req, payload, native, before_effect)
             if not spec.accepts_result(result):
                 raise RuntimeError("Tool returned an unexpected result.")
-        except Exception:
-            audit("failed", "model", op, self.operations[op].risk, req.id)
+            outcome = "completed"
+            return result
+        except Exception as exc:
+            if not claimed and not isinstance(exc, (Denied, ValueError)):
+                audit("failed", "model", req.operation if spec else "unknown", spec.risk if spec else 4, req.id)
             raise
-        audit("completed", "model", op, spec.risk, req.id)
-        return result
-
-    def _execute_native(self, req, args):
-        from core.windows_actions import apply
-
-        if self._platform is None:
-            return apply(req, args, _authority)
-        return apply(req, args, _authority, platform=self._platform)
+        finally:
+            with self._lock:
+                execution.finished = True
+                if claimed:
+                    audit(outcome, "model", req.operation, spec.risk, req.id)
+                    self._active.pop(req.id, None)
+                    if self._mutation == req.id:
+                        self._mutation = None
 
     def invalidate_requests(self):
         with self._lock:
             self._pending.clear()
             self._approved.clear()
+            for execution in self._active.values():
+                execution.cancelled.set()
 
     def stop(self):
         self.stopped.set()
         self.invalidate_requests()
         audit("stopped", "hud", "emergency_stop", 0)
-
-
-_authority = object()

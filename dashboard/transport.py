@@ -1,11 +1,11 @@
 """One literal private bind address and one explicit peer for LAN mode."""
+import secrets
+import ssl
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address, ip_network
 from pathlib import Path
-import secrets
-import ssl
-import tempfile
 
 
 def private_ipv4(value):
@@ -50,14 +50,15 @@ def make_identity(host, password):
 @contextmanager
 def tls_files(host, *, rotate=False):
     """Store only a user-bound DPAPI bundle. Uvicorn receives a temporary encrypted PEM."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes
-    import win32crypt
-    from core.workspace import private_root
     import base64
     import json
     import os
-    from core.workspace import ordinary_path
+
+    import win32crypt
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+
+    from core.workspace import ordinary_path, private_root
     root = private_root()
     bundle = root / (private_ipv4(host) + ".identity")
     ordinary_path(bundle, file=True)

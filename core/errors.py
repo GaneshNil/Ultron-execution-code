@@ -4,3 +4,8 @@ class Denied(PermissionError):
 
 class CapabilityUnavailable(Denied):
     """A registered action is unavailable in the current environment."""
+
+
+
+class ExecutionBusy(Denied):
+    """An earlier side effect is still in flight."""

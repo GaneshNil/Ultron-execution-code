@@ -1,13 +1,31 @@
 [tool.ruff]
 target-version = "py311"
-include = [
-    "main.py", "ULTRON_SETUP.py", "core/audio.py", "core/conversation.py",
-    "core/desktop_*.py", "core/errors.py", "core/live*.py", "core/policy.py",
-    "core/settings.py", "core/tool*.py", "core/windows_actions.py", "memory/contracts.py",
-]
+include = ["*.py"]
 
 [tool.ruff.lint]
 select = ["E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Import-blocked historical adapters retain parse and undefined-name checks.
+"actions/browser_control.py" = ["I001", "F401", "F541", "F841"]
+"actions/computer_control.py" = ["I001", "F401", "F541", "F841"]
+"actions/computer_settings.py" = ["I001", "F401", "F541", "F841"]
+"actions/file_controller.py" = ["I001", "F401", "F541", "F841"]
+"actions/file_processor.py" = ["I001", "F401", "F541", "F841"]
+"actions/flight_finder.py" = ["I001", "F401", "F541", "F841"]
+"actions/game_updater.py" = ["I001", "F401", "F541", "F841"]
+"actions/open_app.py" = ["I001", "F401", "F541", "F841"]
+"actions/reminder.py" = ["I001", "F401", "F541", "F841"]
+"actions/screen_processor.py" = ["I001", "F401", "F541", "F841"]
+"actions/send_message.py" = ["I001", "F401", "F541", "F841"]
+"actions/weather_report.py" = ["I001", "F401", "F541", "F841"]
+"actions/web_search.py" = ["I001", "F401", "F541", "F841"]
+"actions/youtube_video.py" = ["I001", "F401", "F541", "F841"]
+"core/llm_client.py" = ["I001", "F401", "F541", "F841"]
+"core/stt.py" = ["I001", "F401", "F541", "F841"]
+"core/tts.py" = ["I001", "F401", "F541", "F841"]
+"memory/cmr_manager.py" = ["I001", "F401", "F541", "F841"]
+"memory/reminder_manager.py" = ["I001", "F401", "F541", "F841"]
 
 [tool.coverage.run]
 branch = true
@@ -19,3 +37,4 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
+fail_under = 70

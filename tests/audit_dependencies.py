@@ -1,8 +1,8 @@
 """Check only the public package names and versions in the source dependency locks against OSV."""
 import json
-from pathlib import Path
 import re
 import urllib.request
+from pathlib import Path
 
 
 def main():

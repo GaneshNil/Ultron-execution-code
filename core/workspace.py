@@ -1,11 +1,11 @@
 """A bounded logical file workspace. Supplied names never become filesystem paths."""
-from hashlib import sha256
-from pathlib import Path, PureWindowsPath
 import re
 import sqlite3
 import stat
 import sys
 import threading
+from hashlib import sha256
+from pathlib import Path, PureWindowsPath
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 16 * 1024 * 1024
@@ -116,9 +116,9 @@ class Workspace:
             else:
                 raise ValueError("Invalid trash operation.")
 
-    def save_note(self, name, data, previous):
+    def save_note(self, name, data, previous, *, before_write=None):
         if not previous:
-            return self.add("memory", name, data)
+            return self.add("memory", name, data, before_write=before_write)
         with self._lock, self._db:
             self._db.execute("BEGIN IMMEDIATE")
             old = self.read("memory", name)
@@ -127,9 +127,11 @@ class Workspace:
             total = self._db.execute("SELECT sum(length(data)) FROM files").fetchone()[0]
             if len(data) > MAX_FILE or total + len(data) - len(old) > MAX_TOTAL:
                 raise ValueError("Workspace quota reached.")
+            if before_write:
+                before_write()
             self._db.execute("UPDATE files SET data=? WHERE owner='memory' AND name=?", (data,name))
 
-    def add(self, owner, name, data):
+    def add(self, owner, name, data, *, before_write=None):
         name = filename(name)
         if type(data) is not bytes or len(data) > MAX_FILE:
             raise ValueError("File size exceeds the limit.")
@@ -138,6 +140,8 @@ class Workspace:
             count, size = self._db.execute("SELECT count(*),coalesce(sum(length(data)),0) FROM files").fetchone()
             if count >= MAX_FILES or size + len(data) > MAX_TOTAL:
                 raise ValueError("Workspace quota reached.")
+            if before_write:
+                before_write()
             try:
                 self._db.execute("INSERT INTO files VALUES(?,?,?)", (owner, name, data))
             except sqlite3.IntegrityError:

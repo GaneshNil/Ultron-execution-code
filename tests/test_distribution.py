@@ -1,7 +1,7 @@
 """Static gate. Safe to run against a checkout before importing application code."""
 import ast
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 

@@ -1,8 +1,8 @@
 import json
-from datetime import datetime
-from threading import RLock
-from pathlib import Path
 import sys
+from pathlib import Path
+from threading import RLock
+
 from core.workspace import ordinary_path
 
 
@@ -42,7 +42,7 @@ def load_memory() -> dict:
                         data[key] = {}
                 return data
             return _empty_memory()
-        except Exception as e:
+        except Exception:
             print("[Memory] Existing memory unavailable.")
             return _empty_memory()
 

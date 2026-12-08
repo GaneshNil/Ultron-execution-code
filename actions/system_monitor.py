@@ -1,5 +1,6 @@
 """Read-only measurements. Process details stay on the local HUD."""
 import time
+
 import psutil
 
 

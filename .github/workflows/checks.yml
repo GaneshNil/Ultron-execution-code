@@ -35,6 +35,9 @@ jobs:
       - run: python -m tests.scan_distribution
       - run: python -m coverage run -m pytest -q
       - run: python -m coverage report
+      - run: >-
+          python -m coverage report --fail-under=82
+          --include="core/policy.py,core/tool_dispatch.py,dashboard/server.py,dashboard/transport.py,memory/config_manager.py"
       - run: node tests/dashboard_client.test.cjs
   advisories:
     runs-on: ubuntu-24.04

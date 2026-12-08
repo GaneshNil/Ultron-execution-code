@@ -1,9 +1,11 @@
-import sys
 import platform
-from pathlib import Path
+import sys
 from functools import lru_cache
+from pathlib import Path
 
-from memory.config_manager import load_api_keys as load_config, get_secret, save_preferences
+from memory.config_manager import get_secret, load_api_keys, save_preferences
+
+load_config = load_api_keys
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):

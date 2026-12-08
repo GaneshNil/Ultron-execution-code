@@ -1,12 +1,12 @@
 """Test normal entry points with in-memory providers, sockets, documents and local UI."""
 import asyncio
+import ssl
+import unittest
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
-import ssl
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from core.live_provider import ApiKeyMissing, exception_leaves

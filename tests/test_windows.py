@@ -1,9 +1,9 @@
 """Run on Windows 11 as an ordinary user. All assets are temporary synthetic fixtures."""
 import json
-from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 
@@ -41,6 +41,7 @@ class NativeWindowsTests(unittest.TestCase):
         import win32api
         import win32con
         import win32security
+
         from core.workspace import _private_directory
         from dashboard.transport import tls_files
 
@@ -56,3 +57,32 @@ class NativeWindowsTests(unittest.TestCase):
                 self.assertFalse(Path(params["ssl_keyfile"]).exists())
                 with tls_files("192.168.2.3") as (other,_):
                     self.assertEqual(Path(other["ssl_certfile"]).read_bytes(),cert)
+
+
+def test_mutex_acquisition_uses_sid_and_closes_duplicate_handle():
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from core.instance import acquire
+
+    first, duplicate, after_close = (Mock() for _ in range(3))
+    api = SimpleNamespace(GetCurrentProcess=Mock(return_value="process"),
+                          GetLastError=Mock(side_effect=[0, 183, 0]))
+    security = SimpleNamespace(TokenUser=1, OpenProcessToken=Mock(return_value="token"),
+                               GetTokenInformation=Mock(return_value=("sid", 0)),
+                               ConvertSidToStringSid=Mock(return_value="S-1-0-fixture"))
+    event = SimpleNamespace(CreateMutex=Mock(side_effect=[first, duplicate, after_close]))
+    modules = {"win32api": api, "win32security": security, "win32event": event,
+               "win32con": SimpleNamespace(TOKEN_QUERY=8),
+               "winerror": SimpleNamespace(ERROR_ALREADY_EXISTS=183)}
+    with patch.dict(sys.modules, modules):
+        assert acquire() is first
+        assert acquire() is None
+        duplicate.Close.assert_called_once_with()
+        first.Close.assert_not_called()
+        first.Close()
+        assert acquire() is after_close
+        after_close.Close()
+    security.GetTokenInformation.assert_called_with("token", 1)
+    event.CreateMutex.assert_called_with(None, False, r"Local\ULTRON-S-1-0-fixture")

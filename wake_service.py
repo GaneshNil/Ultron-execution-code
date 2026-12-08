@@ -10,14 +10,10 @@ Usage:
 Use the console launcher to consent to this listening session.
 """
 
-import os
+import subprocess
 import sys
 import time
-import subprocess
-import threading
 from pathlib import Path
-
-import psutil
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 WAKE_PHRASES = [

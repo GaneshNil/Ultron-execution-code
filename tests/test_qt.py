@@ -1,8 +1,9 @@
 """Offscreen native Qt dialog checks. Set QT_QPA_PLATFORM=offscreen on headless Linux."""
-from concurrent.futures import Future
 import importlib.util
+from concurrent.futures import Future
 from unittest import TestCase, skipUnless
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
+
 
 @skipUnless(importlib.util.find_spec("PyQt6"),"Qt wheels unavailable")
 class QtReviewTests(TestCase):

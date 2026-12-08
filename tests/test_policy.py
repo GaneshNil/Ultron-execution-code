@@ -1,15 +1,15 @@
 import dataclasses
 import importlib
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from actions.system_monitor import SystemMonitor
-from core.policy import Denied, Policy, OPERATIONS
+from core.policy import OPERATIONS, Denied, Policy
 from core.tool_declarations import TOOL_DECLARATIONS
-from core.workspace import Workspace, filename
 from core.windows_actions import apply
+from core.workspace import Workspace, filename
 
 
 class PolicyTests(unittest.TestCase):
@@ -95,8 +95,8 @@ class PolicyTests(unittest.TestCase):
 
     def test_legacy_entrypoints_and_internal_helpers_block(self):
         from actions.code_helper import code_helper
-        from actions.dev_agent import dev_agent
         from actions.desktop import desktop_control
+        from actions.dev_agent import dev_agent
         from core.installer import install_for_config
         from memory.memory_manager import save_memory
         for fn in (dev_agent,code_helper,desktop_control,install_for_config,save_memory):

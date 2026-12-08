@@ -1,18 +1,18 @@
 """Same-origin dashboard with native-only pairing, revocation and transfer approval."""
 import asyncio
+import json
+import secrets
+import socket
+import time
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
-import json
 from pathlib import Path
-import secrets
-import socket
-import time
 
+import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-import uvicorn
 
 from core.policy import audit
 from core.workspace import MAX_FILE, filename

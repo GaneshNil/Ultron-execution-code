@@ -9,8 +9,8 @@ def mutex_name():
 
 
 def acquire():
-    import win32event
     import win32api
+    import win32event
     import winerror
     handle = win32event.CreateMutex(None, False, mutex_name())
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:

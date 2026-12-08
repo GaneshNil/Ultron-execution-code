@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import io
-from hashlib import sha256
-import time
 import json
 import os
 import sys
+import time
+from hashlib import sha256
 from pathlib import Path
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -37,22 +37,45 @@ if "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(_ui_chrome_flags)
 
 try:
+    from PyQt6.QtWebEngineCore import (
+        QWebEngineSettings,
+        QWebEngineUrlRequestInterceptor,
+    )
     from PyQt6.QtWebEngineWidgets import QWebEngineView
-    from PyQt6.QtWebEngineCore import QWebEngineSettings, QWebEngineUrlRequestInterceptor
     _WEBENGINE_OK = True
 except ImportError:
     _WEBENGINE_OK = False
 
 from PyQt6.QtCore import (
-    Qt, QUrl, pyqtSignal, QCoreApplication, QEventLoop, QTimer,
+    QCoreApplication,
+    QEventLoop,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QColor, QPalette, QSurfaceFormat, QPixmap,
+    QColor,
+    QPalette,
+    QPixmap,
+    QSurfaceFormat,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QLabel, QMainWindow, QVBoxLayout, QWidget,
-    QDialog, QLineEdit, QPushButton, QHBoxLayout, QMessageBox, QInputDialog,
-    QPlainTextEdit, QCheckBox, QToolBar, QDialogButtonBox,
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
 
 _qt_env_initialized = False
@@ -102,8 +125,9 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 BASE_DIR   = _base_dir()
-from memory.config_manager import get_gemini_key, save_api_keys as _write_api_key
 from core.settings import load_desktop_settings
+from memory.config_manager import get_gemini_key
+from memory.config_manager import save_api_keys as _write_api_key
 
 _PLACEHOLDER_KEY = "YOUR_GEMINI_API_KEY_HERE"
 
@@ -241,7 +265,6 @@ class UltronWebWindow(QMainWindow):
         self.on_remote_clicked = None
         self.on_interrupt = None
 
-        import time
         self._last_reload_time = 0.0
 
         if _WEBENGINE_OK:

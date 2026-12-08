@@ -1,12 +1,12 @@
 """Preferences and per-user DPAPI credentials. No plaintext credential backups."""
 import base64
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
+from pathlib import Path
 
 from core.workspace import ordinary_path
 

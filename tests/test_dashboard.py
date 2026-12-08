@@ -1,12 +1,13 @@
 """In-process ASGI traffic, synthetic origins, no listeners, devices or cloud calls."""
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from hashlib import sha256
-import json
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import httpx
+
 from core.workspace import MAX_FILE, Workspace
 from dashboard.server import COOKIE, DashboardServer
 
@@ -198,6 +199,23 @@ class DashboardTests(IsolatedAsyncioTestCase):
         await self.pair(("files",))
         self.assertEqual((await self.c.get("/api/files")).json(),{"files":[]})
         self.assertEqual((await self.c.get("/uploads/example.txt")).status_code,404)
+
+    async def test_empty_file_requires_review_and_round_trips_for_its_device(self):
+        await self.pair(("files",))
+        self.s.review.return_value = False
+        denied = await self.c.post("/api/upload", headers={"X-Filename": "empty.txt"}, content=b"")
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(self.workspace.list(), [])
+
+        self.s.review.return_value = True
+        response = await self.c.post("/api/upload", headers={"X-Filename": "empty.txt"}, content=b"")
+        self.assertEqual(response.json(), {"ok": True, "name": "empty.txt", "size": 0})
+        self.assertIn("0 bytes", self.s.review.await_args.args[0])
+        self.assertIn(sha256(b"").hexdigest(), self.s.review.await_args.args[0])
+        download = await self.c.get("/uploads/empty.txt")
+        self.assertEqual((download.status_code, download.content), (200, b""))
+        await self.pair(("files",))
+        self.assertEqual((await self.c.get("/uploads/empty.txt")).status_code, 404)
 
     async def test_revocation_or_stop_during_review_blocks_commit(self):
         await self.pair(("files",))

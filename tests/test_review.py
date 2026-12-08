@@ -4,13 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
 import httpx
 
-from core.policy import Policy, Denied, audit, configure_audit, LOG
+import wake_service
+from core.policy import LOG, Denied, Policy, configure_audit
 from dashboard.server import DashboardServer
 from memory import config_manager as cfg
 from utils import env
-import wake_service
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -70,7 +71,9 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
 
     def test_tls_rotation_replaces_legacy_bundle_and_exports_public_root(self):
         from types import SimpleNamespace
+
         from cryptography import x509
+
         from dashboard.transport import tls_files
         dummy = SimpleNamespace(CryptProtectData=lambda raw,*args:raw,
                                 CryptUnprotectData=lambda blob,*args:("",blob))
@@ -88,7 +91,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(keyfile.exists())
             with tls_files(host):
                 self.assertEqual((Path(tmp)/(host+"-trust.cer")).read_bytes(),before)
-            from datetime import datetime,timedelta,timezone
+            from datetime import datetime, timedelta, timezone
             class FutureDate(datetime):
                 @classmethod
                 def now(cls,tz=None):

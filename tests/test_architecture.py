@@ -1,9 +1,9 @@
 """Contracts for the Phase 2 module boundaries. All effects use synthetic data."""
 import asyncio
-from contextlib import asynccontextmanager
-from pathlib import Path
 import subprocess
 import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -25,7 +25,7 @@ from core.workspace import Workspace
 
 class RegistryTests(IsolatedAsyncioTestCase):
     async def test_example_static_tool_cannot_bypass_policy(self):
-        def echo(workspace, request, args, native):
+        def echo(workspace, request, args, native, before_effect):
             return args["text"]
 
         registry = dict(OPERATIONS)
@@ -50,7 +50,8 @@ class RegistryTests(IsolatedAsyncioTestCase):
                                      session=lambda: session)
         self.assertEqual(denied.response["code"], "denied")
         success = await dispatch_tool(fc, policy=policy, workspace=None, review=review, session=lambda: session)
-        self.assertEqual(success.response, {"status": "ok", "code": "completed", "result": "sample"})
+        self.assertEqual(success.response, {"status": "ok", "code": "completed", "result": "sample",
+                                            "request_id": success.response["request_id"]})
 
     async def test_windows_adapter_receives_only_fixed_destinations_after_review(self):
         native = MagicMock()

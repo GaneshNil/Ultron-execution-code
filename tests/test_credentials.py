@@ -1,15 +1,15 @@
-import base64
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+
 from dashboard.transport import make_identity
 from memory import config_manager as cfg
 

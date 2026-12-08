@@ -1,5 +1,5 @@
 # config/__init__.py
-import json, os, platform
+import platform
 from pathlib import Path
 
 _CONFIG_PATH = Path(__file__).parent / "api_keys.json"
@@ -11,6 +11,7 @@ def _platform_os() -> str:
     )
 
 from memory.config_manager import load_api_keys as get_config
+
 
 def get_os() -> str:
     """Returns: 'windows' | 'mac' | 'linux'"""
