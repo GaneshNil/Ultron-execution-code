@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from core.policy import audit
+from core.workflows import MAX_STEPS
 from core.workspace import MAX_FILE, filename
 from dashboard.transport import private_ipv4, tls_files
 
@@ -22,6 +23,8 @@ STATIC = Path(__file__).parent / "static"
 PORT = 8000
 MAX_QUEUED_INPUT = 32
 CAPS = frozenset({"status", "chat", "microphone", "files"})
+WORKFLOW_STATES = frozenset({"awaiting_approval", "running", "paused", "cancelling",
+                            "completed", "partially_completed", "failed", "cancelled", "interrupted", "blocked"})
 COOKIE = "ultron_session"
 CSP = ("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
        "img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; "
@@ -41,6 +44,7 @@ class Device:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(MAX_QUEUED_INPUT + 1))
     worker: asyncio.Task | None = None
     mic_delivered: bool = False
+    status_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class DashboardServer:
@@ -57,6 +61,7 @@ class DashboardServer:
         self.__issuer = issuer if issuer is not None else object()
         self.workspace, self.review, self.conversation = workspace, review, conversation
         self.devices = {}
+        self._latest_workflow = None
         self.challenge = None
         self.failures = deque(maxlen=5)
         self.server = None
@@ -268,6 +273,13 @@ class DashboardServer:
         state = msg.get("state")
         if msg.get("type") == "telemetry" and all(type(msg.get(k)) in (int,float) and 0 <= msg[k] <= 100 for k in ("cpu","mem")):
             payload = {"type":"telemetry", "cpu":msg["cpu"], "mem":msg["mem"]}
+        elif msg.get("type") == "workflow":
+            finished, total = msg.get("finished"), msg.get("total")
+            if (type(state) is not str or state not in WORKFLOW_STATES or type(finished) is not int
+                    or type(total) is not int or not 0 <= finished <= total or not 1 <= total <= MAX_STEPS):
+                return
+            payload = {"type": "workflow", "state": state, "finished": finished, "total": total}
+            self._latest_workflow = payload
         elif msg.get("type") not in ("state", "status") or state not in {
                 "LISTENING", "MUTED", "SPEAKING", "THINKING", "active", "sleeping", "SLEEPING"}:
             return
@@ -284,7 +296,10 @@ class DashboardServer:
             return
         try:
             async with asyncio.timeout(1):
-                await ws.send_json(payload)
+                async with dev.status_lock:
+                    if (self._valid(token, "status") is dev and dev.sockets.get("status") is ws
+                            and (payload["type"] != "workflow" or self._latest_workflow is payload)):
+                        await ws.send_json(payload)
         except (OSError, RuntimeError, WebSocketDisconnect, TimeoutError):
             pass
 
@@ -300,6 +315,8 @@ class DashboardServer:
         dev.sockets[cap] = ws
         try:
             await ws.accept(subprotocol="ultron-v1")
+            if cap == "status" and self._latest_workflow:
+                await self._send_status(token, ws, self._latest_workflow)
             while True:
                 msg = await ws.receive()
                 if msg["type"] == "websocket.disconnect":

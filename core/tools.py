@@ -39,14 +39,17 @@ class Operation:
     cancellation: str = "before the effect begins"
     audit: str = "redacted decision and outcome"
     mutates: bool = False
+    optional: tuple[str, ...] = ()
 
     @property
     def input_schema(self):
-        return {"type": "OBJECT", "properties": {field: {"type": "STRING"} for field in self.fields},
+        return {"type": "OBJECT", "properties": {field: {"type": "INTEGER" if field == "max_results" else "STRING"} for field in self.fields + self.optional},
                 "required": list(self.fields)}
 
     @property
     def output_schema(self):
+        if self.output == "records":
+            return {"type": "array", "items": {"type": "object"}}
         if self.output == "text":
             return {"type": "string"}
         fields = _OUTPUT_FIELDS[self.output]
@@ -54,6 +57,8 @@ class Operation:
                 "properties": {key: _json_field(kind) for key, kind in fields.items()}}
 
     def accepts_result(self, result):
+        if self.output == "records":
+            return isinstance(result, list) and len(result) <= 128 and all(isinstance(item, dict) for item in result)
         if self.output == "text":
             return isinstance(result, str)
         fields = _OUTPUT_FIELDS[self.output]
@@ -84,6 +89,11 @@ def _status(workspace, request, args, native, before_effect):
     return get_system_status()
 
 
+def _discover(workspace, request, args, native, before_effect):
+    from core.app_catalog import describe_apps
+    return describe_apps(args.get("query", ""))
+
+
 def _native(workspace, request, args, native, before_effect):
     return native()
 
@@ -96,7 +106,22 @@ _DRAFT = ("name", "content")
 OPERATIONS = MappingProxyType({
     "system_status": Operation(0, (), "Read aggregate CPU, RAM, uptime and process count.",
                                _status, "psutil", output="metrics"),
-    "open_app": _windows(1, ("app_name",), "Open Calculator or Notepad on Windows.", "app_launch"),
+    "list_directory": Operation(0, (), "List bounded names, types and references under Documents (default), Desktop, Downloads or the locally selected project. Use relative subpath.",
+                                _native, "host", output="records", optional=("location", "subpath", "max_results"), timeout=12),
+    "search_files": Operation(0, ("query",), "Search a Known Folder by partial filename or wildcard. Returns relative names and session references only.",
+                              _native, "host", output="records", optional=("location", "subpath", "max_results"), timeout=12),
+    "find_projects": Operation(0, (), "Find Git or manifest projects under Documents (default), Desktop, Downloads or project. Use the returned reference for opening or coding.",
+                               _native, "host", output="records", optional=("location", "subpath", "query", "max_results"), timeout=12),
+    "open_in_ide": Operation(2, ("reference",), "Open a discovered reference in Visual Studio Code or Antigravity IDE after native review.",
+                             _native, "host", optional=("application",), mutates=True, timeout=18),
+    "open_path": Operation(2, ("reference",), "Open a discovered folder in File Explorer or file in a supported editor after native review.",
+                           _native, "host", optional=("application",), mutates=True, timeout=18),
+    "read_authorized_file": Operation(3, ("reference",), "Preview a discovered small UTF-8 file locally and share the exact reviewed text with Gemini.",
+                                      _native, "host", output="untrusted_document"),
+    "discover_apps": Operation(0, (), "Find installed Windows applications by optional query. Returns safe IDs, names, categories and launch eligibility.",
+                               _discover, "windows", output="records", optional=("query",), timeout=12),
+    "open_app": Operation(2, ("app_name",), "Open one installed Windows app using its exact name, alias or discovered ID. Requires local approval unless a basic launch is enabled.",
+                          _native, "windows", native_capability="app_launch", mutates=True, timeout=15),
     "desktop_control": _windows(1, ("action",), "Adjust Windows audio by one volume_up, volume_down or volume_mute step.", "volume"),
     "web_search": _windows(3, ("query",), "Open a Google search in the default browser after local approval.", "approved_link"),
     "weather_report": _windows(3, ("city",), "Open a Google weather search after local approval.", "approved_link"),

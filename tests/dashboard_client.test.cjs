@@ -67,6 +67,20 @@ test('paired client authenticates HTTP and WebSocket without credential URLs', a
   assert.equal(upload.options.headers['X-Ultron-Session'],'dummy-proof');
 });
 
+test('paired workflow progress renders separately from voice and private content', () => {
+  const b = browser('app');
+  const progress = {type:'workflow', state:'paused', finished:2, total:4, text:'private'};
+  const oldVoice = b.byId('voice-readout').textContent;
+  b.context.receiveTelemetry(progress);
+  assert.equal(b.byId('workflow-readout').textContent, 'Paused · 2/4');
+  assert.equal(b.byId('workflow-label').hidden, false);
+  assert.equal(b.byId('voice-readout').textContent, oldVoice);
+  for (const invalid of [{state:'unknown'}, {state:'__proto__'}, {total:13}, {finished:-1}, {total:'4'}]) {
+    b.context.receiveTelemetry({...progress, ...invalid});
+    assert.equal(b.byId('workflow-readout').textContent, 'Paused · 2/4');
+  }
+});
+
 test('upload failures convey actionable messages even for empty or non-JSON bodies', async () => {
   const b = browser('app');
   await new Promise(setImmediate);

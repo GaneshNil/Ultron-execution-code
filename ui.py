@@ -65,6 +65,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -73,6 +74,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -237,6 +239,9 @@ class UltronWebWindow(QMainWindow):
     _content_sig = pyqtSignal(str, str)
     _reconfig_sig = pyqtSignal()
     _review_sig = pyqtSignal(object, object)
+    _coding_project_sig = pyqtSignal(str, object)
+    _window_review_sig = pyqtSignal(object)
+    _test_note_sig = pyqtSignal(str, object, object)
     _metrics_sig = pyqtSignal(dict)
     _privacy_sig = pyqtSignal(str)
     _input_sig = pyqtSignal(bool)
@@ -255,6 +260,8 @@ class UltronWebWindow(QMainWindow):
         self.authority = object()  # Never exported to the WebEngine page.
         self.controller = None
         self._review_open = False
+        self._inspection_busy = False
+        self._note_busy = False
         self._camera_session = None
         self._muted = True
         self._mic_active = False
@@ -318,6 +325,9 @@ class UltronWebWindow(QMainWindow):
         self._reconfig_sig.connect(self._on_reconfig)
 
         self._review_sig.connect(self._review_action)
+        self._coding_project_sig.connect(self._select_coding_project)
+        self._window_review_sig.connect(lambda future: self._inspect_window("share", future))
+        self._test_note_sig.connect(self._create_test_note)
         self._metrics_sig.connect(lambda m: self._eval_js("window.receiveTelemetry?.(" + json.dumps(m) + ")"))
         self._security_bar()
         try:
@@ -344,9 +354,11 @@ class UltronWebWindow(QMainWindow):
         self._privacy_sig.connect(self.privacy.setText)
         self._input_sig.connect(self._input_status)
         bar.addWidget(self.privacy)
-        for label, fn in [("PC mic", self._toggle_mute), ("Share capture", self._capture),
+        for label, fn in [("PC mic", self._toggle_mute), ("Inspect window", lambda: self._inspect_window("local")),
+                          ("Share capture", self._capture), ("New note", self._new_note), ("Workflow", self._workflow),
                           ("Pair device", self._pair), ("Devices", self._devices),
                           ("Network", self._network), ("Reconnect", self._reconnect), ("Workspace", self._workspace),
+                          ("Project folder", self._project_folder),
                           ("Permissions", self._permissions), ("Emergency stop", self._stop)]:
             bar.addAction(label, fn)
 
@@ -380,14 +392,96 @@ class UltronWebWindow(QMainWindow):
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(text)
         box.exec()
+        box.deleteLater()
+
+    def _workflow(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Current workflow")
+        layout = QVBoxLayout(dlg)
+        report = QPlainTextEdit(dlg)
+        report.setReadOnly(True)
+        layout.addWidget(report)
+        autonomy = QCheckBox("Allow autonomous workflows and coding delegation for this session", dlg)
+        layout.addWidget(autonomy)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        controls = {}
+        displayed = ""
+
+        def settings():
+            try:
+                state = self._call("workflow_settings")
+                autonomy.setChecked(bool(state["enabled"]))
+                autonomy.setEnabled(not state["locked"])
+            except Exception:
+                autonomy.setEnabled(False)
+
+        def change_autonomy(enabled):
+            try:
+                self._call("workflow_enable", enabled)
+            except Exception:
+                self._notice("This workflow setting is unavailable.")
+            settings()
+            refresh()
+
+        def refresh():
+            nonlocal displayed
+            displayed = ""
+            status = "unavailable"
+            try:
+                data = self._call("workflow_status")
+                status = data["status"]
+                lines = [f"Status: {status}"]
+                if data.get("objective"):
+                    lines.append(data["objective"])
+                for step in data.get("steps", []):
+                    lines.append(f"{step['name']} — {step['status']}\n{step.get('detail', '')}")
+                for previous in data.get("history", []):
+                    lines.append(f"Previous workflow {previous['id']} — {previous['status']}")
+                displayed = data.get("id", "")
+                report.setPlainText("\n\n".join(lines))
+            except Exception:
+                report.setPlainText("Workflow status unavailable.")
+            controls["pause"].setEnabled(bool(displayed) and status == "running")
+            controls["resume"].setEnabled(bool(displayed) and status == "paused")
+            controls["cancel"].setEnabled(bool(displayed) and status in ("awaiting_approval", "running", "paused"))
+
+        def change(action):
+            try:
+                self._call("workflow_" + action, displayed)
+            except Exception:
+                self._notice("The workflow changed or the requested action is unavailable.")
+            refresh()
+
+        for name in ("pause", "resume", "cancel"):
+            btn = QPushButton(name.capitalize(), dlg)
+            controls[name] = btn
+            btn.clicked.connect(lambda checked=False, action=name: change(action))
+            row.addWidget(btn)
+        reload_btn = QPushButton("Refresh", dlg)
+        reload_btn.clicked.connect(refresh)
+        row.addWidget(reload_btn)
+        close = QPushButton("Close", dlg)
+        close.clicked.connect(dlg.accept)
+        row.addWidget(close)
+        settings()
+        autonomy.clicked.connect(change_autonomy)
+        refresh()
+        dlg.resize(560, 320)
+        dlg.exec()
+        dlg.deleteLater()
 
     def _review_action(self, review, future):
         text, request = review
         import concurrent.futures
         if future.done():
             return
-        if self._review_open or not self.controller or self.controller.policy.stopped.is_set():
+        if not self.controller or self.controller.policy.stopped.is_set():
             future.set_result(False)
+            return
+        if self._review_open:
+            # A cancelled awaiter can release the asyncio lock one Qt tick before its dialog closes.
+            QTimer.singleShot(150, lambda: self._review_action(review, future))
             return
         self._review_open = True
         dlg = QDialog(self)
@@ -413,7 +507,8 @@ class UltronWebWindow(QMainWindow):
                 future.set_result(allowed)
             except concurrent.futures.InvalidStateError:
                 pass
-            dlg.deleteLater()
+            finally:
+                dlg.deleteLater()
         dlg.finished.connect(finish)
         dlg.resize(560, 360)
         dlg.show()
@@ -424,6 +519,32 @@ class UltronWebWindow(QMainWindow):
         timer.setSingleShot(True)
         timer.timeout.connect(dlg.reject)
         timer.start(40000)
+
+    def _select_coding_project(self, name, future):
+        if future.done():
+            return
+        if not self.controller or self.controller.policy.stopped.is_set():
+            future.set_result("")
+            return
+        dialog = QFileDialog(self)
+        dialog.setWindowTitle("Select the Git checkout for " + name)
+        dialog.setFileMode(QFileDialog.FileMode.Directory)
+        dialog.setOption(QFileDialog.Option.ShowDirsOnly)
+        dialog.setOption(QFileDialog.Option.DontUseNativeDialog)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+
+        def finished(result):
+            files = dialog.selectedFiles() if result == QDialog.DialogCode.Accepted else []
+            if not future.done() and future.set_running_or_notify_cancel():
+                future.set_result(files[0] if files else "")
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        poll = QTimer(dialog)
+        poll.timeout.connect(lambda: dialog.reject() if future.done() or self.controller.policy.stopped.is_set() else None)
+        poll.start(150)
+        QTimer.singleShot(60000, dialog.reject)
+        dialog.open()
 
     def _permissions(self):
         if self.controller and not self.controller.policy.stopped.is_set():
@@ -524,6 +645,14 @@ class UltronWebWindow(QMainWindow):
         except Exception:
             self._notice("Network change failed. Select loopback to restore local access.")
 
+    def _project_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Authorize project folder names for this session")
+        if path:
+            try:
+                self._notice(self._call("project_folder", path))
+            except Exception:
+                self._notice("Choose an ordinary local project folder.")
+
     def _workspace(self):
         try:
             rows = self._call("workspace")
@@ -540,6 +669,10 @@ class UltronWebWindow(QMainWindow):
                        ["Preview as text", "Share to a device", "Move to trash"])
             if not owner.startswith("trash/") and owner not in ("memory","desktop"):
                 options.append("Copy to desktop workspace")
+            extension = Path(name).suffix.casefold()
+            if (owner == "desktop" and extension in {".txt", ".md"}
+                    or owner == "workflow-slides" and extension == ".html"):
+                options.append("Export new file")
             choice, ok = QInputDialog.getItem(self, "Workspace file", name, options, editable=False)
             if not ok or self.controller.policy.stopped.is_set():
                 return
@@ -547,6 +680,19 @@ class UltronWebWindow(QMainWindow):
                 return self._notice(self._call("promote", owner, name, digest))
             if choice == "Preview as text":
                 return self._notice(data[:32768].decode("utf8", errors="replace"))
+            if choice == "Export new file":
+                from core.window_observation import checked_destination
+
+                destination, _ = QFileDialog.getSaveFileName(self, "Export as a new file", name,
+                                                              f"Original format (*{extension})")
+                if not destination or self.controller.policy.stopped.is_set():
+                    return
+                path = checked_destination(destination, extension)
+                if self.controller.policy.stopped.is_set():
+                    return
+                with path.open("xb") as output:
+                    output.write(data)
+                return self._notice("Exported to " + str(path))
             trash = {"Restore": "restore", "Purge": "purge", "Move to trash": "trash"}.get(choice)
             if trash:
                 if trash == "purge" and QMessageBox.question(self, "Permanently delete this workspace file?",
@@ -564,19 +710,238 @@ class UltronWebWindow(QMainWindow):
         except Exception:
             self._notice("Workspace operation unavailable or conflicting filename.")
 
+    def _new_note(self):
+        text, ok = QInputDialog.getMultiLineText(self, "New Notepad document", "Plain text")
+        if ok:
+            self._create_test_note(text, lambda: None, None)
+
+    def _create_test_note(self, text, before_effect, future):
+        import concurrent.futures
+
+        from core import window_observation as windows
+
+        result = {"status": "denied", "result": "No note was created."}
+        session = self.controller.session if self.controller else None
+        saved = False
+        owned = False
+        dialogs = []
+
+        def check():
+            if (not self.controller or self.controller.policy.stopped.is_set()
+                    or future is not None and (future.done() or session is None or self.controller.session is not session)):
+                raise windows.ObservationError("The request was interrupted.")
+            before_effect()
+
+        try:
+            check()
+            if self._note_busy or self._inspection_busy:
+                return
+            self._note_busy = owned = True
+            windows.note_bytes(text)
+            save = QFileDialog(self)
+            dialogs.append(save)
+            save.setOption(QFileDialog.Option.DontUseNativeDialog)
+            save.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+            save.setWindowTitle("Choose a new .txt file for Notepad")
+            save.setNameFilter("Plain text (*.txt)")
+            save.setDefaultSuffix("txt")
+            QTimer.singleShot(40000, save.reject)
+            if not save.exec() or not save.selectedFiles():
+                return
+            check()
+            path = windows.checked_destination(save.selectedFiles()[0], ".txt")
+            dialog = QDialog(self)
+            dialogs.append(dialog)
+            dialog.setWindowTitle("Create and open this new Notepad document?")
+            layout = QVBoxLayout(dialog)
+            location = QLabel("New file: " + str(path))
+            location.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(location)
+            content = QPlainTextEdit(dialog)
+            content.setReadOnly(True)
+            content.setPlainText(text)
+            layout.addWidget(content)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+            approve = buttons.addButton("Create file and open Notepad", QDialogButtonBox.ButtonRole.AcceptRole)
+            approve.setAutoDefault(False)
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(buttons)
+            QTimer.singleShot(40000, dialog.reject)
+            approved = dialog.exec()
+            content.clear()
+            if not approved:
+                return
+            windows.save_new_note(path, text, check)
+            saved = True
+            result = {"status": "partial", "result": "New file saved and verified on disk. Editor opening is unverified."}
+            windows.launch_note(path, check)
+            result["result"] = "New file verified on disk and Notepad launch requested. Visible text is unverified."
+            self._inspection_busy = True
+            self._privacy_status()
+            deadline = time.monotonic() + 4
+            while True:
+                check()
+                targets = [t for t in windows.candidates() if windows.matches_note_title(t, path)]
+                if targets or time.monotonic() >= deadline:
+                    break
+                wait = QEventLoop(self)
+                QTimer.singleShot(150, wait.quit)
+                wait.exec()
+                wait.deleteLater()
+            if not targets:
+                return
+            labels = [windows.label(t) for t in targets]
+            chooser = QInputDialog(self)
+            dialogs.append(chooser)
+            chooser.setWindowTitle("Verify the new document in Notepad")
+            chooser.setLabelText("Choose the window for the file you just saved. ULTRON will check the document "
+                                 "text locally. Cancel to finish with disk verification.")
+            chooser.setComboBoxItems(labels)
+            chooser.setOkButtonText("Verify document")
+            QTimer.singleShot(35000, chooser.reject)
+            if chooser.exec():
+                check()
+                target = targets[labels.index(chooser.textValue())]
+                if windows.matches_note_title(target, path):
+                    actual = windows.observe(target).text
+                    def lines(value):
+                        return value.replace("\r\n", "\n").replace("\r", "\n")
+                    if lines(actual) == lines(text):
+                        result = {"status": "ok", "result": "Verified the new file on disk and its text in Notepad."}
+        except windows.ObservationError as exc:
+            result = {"status": "partial" if saved else "error",
+                      "result": ("File saved. " if saved else "") + str(exc)}
+        except Exception:
+            if not saved:
+                result = {"status": "error", "result": "The note could not be created and verified. Check the destination."}
+        finally:
+            for d in dialogs:
+                d.deleteLater()
+            if owned:
+                self._note_busy = self._inspection_busy = False
+                self._privacy_status()
+            if future is None:
+                self._notice(result["result"])
+            elif not future.done():
+                try:
+                    future.set_result(result)
+                except concurrent.futures.InvalidStateError:
+                    pass
+
+    def _inspect_window(self, mode, future=None):
+        from core import window_observation as windows
+
+        result = {"approved": False}
+        session = self.controller.session if self.controller else None
+
+        def authorized():
+            return (self.controller and not self.controller.policy.stopped.is_set()
+                    and (mode == "local" or session is not None and self.controller.session is session)
+                    and (future is None or not future.done()))
+
+        def finish():
+            if future is not None and not future.done():
+                import concurrent.futures
+                try:
+                    future.set_result(result)
+                except concurrent.futures.InvalidStateError:
+                    pass
+
+        if self._note_busy or self._inspection_busy or not authorized():
+            finish()
+            return
+        self._inspection_busy = True
+        self._privacy_status()
+        picker = preview = editor = None
+        try:
+            targets = windows.candidates()
+            if not targets:
+                return self._notice("Open a short, non-sensitive document in Microsoft Notepad. "
+                                    "Only a selected supported editor can be inspected.")
+            labels = [windows.label(t) for t in targets]
+            picker = QInputDialog(self)
+            picker.setWindowTitle("Authorize one local window inspection")
+            picker.setLabelText("Choose a non-sensitive Notepad document. ULTRON will read up to 4096 "
+                                "UTF-16 units locally. Inspect only documents you intend to show.")
+            picker.setComboBoxItems(labels)
+            picker.setOkButtonText("Inspect locally")
+            QTimer.singleShot(40000, picker.reject)
+            if not picker.exec() or not authorized():
+                return
+            snap = windows.observe(targets[labels.index(picker.textValue())])
+            if mode == "frame":
+                image = windows.document_frame(snap)
+                from PyQt6.QtGui import QImage
+
+                pixels = image.tobytes()
+                pix = QPixmap.fromImage(QImage(pixels, image.width, image.height, image.width * 3,
+                                               QImage.Format.Format_RGB888))
+                return self._preview_capture(pix, session, lambda: windows.verify(snap))
+
+            preview = QDialog(self)
+            preview.setWindowTitle("Review selected Notepad text")
+            layout = QVBoxLayout(preview)
+            text = snap.excerpt() if mode == "share" else snap.text
+            if mode == "share" and not text:
+                return self._notice("The selected document is empty.")
+            message = ("Share exactly this text with the current desktop Gemini conversation?"
+                       if mode == "share" else "Local document preview")
+            layout.addWidget(QLabel(message))
+            editor = QPlainTextEdit(preview)
+            editor.setReadOnly(True)
+            editor.setPlainText(text)
+            layout.addWidget(editor)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+            accept = buttons.addButton("Share text with Gemini" if mode == "share" else "Find and select text",
+                                       QDialogButtonBox.ButtonRole.AcceptRole)
+            accept.setAutoDefault(False)
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+            buttons.accepted.connect(preview.accept)
+            buttons.rejected.connect(preview.reject)
+            layout.addWidget(buttons)
+            QTimer.singleShot(40000, preview.reject)
+            preview.resize(560, 360)
+            if not preview.exec() or not authorized():
+                return
+            if mode == "local":
+                phrase, ok = QInputDialog.getText(self, "Select text in the original editor", "Exact unique phrase")
+                if ok and authorized():
+                    windows.select_text(snap, phrase)
+                    self._notice("Verified the selection in the original editor.")
+                return
+            windows.verify(snap)
+            if not authorized():
+                return
+            result = {"approved": True, "source": "Microsoft Notepad", "untrusted_text": text}
+            if future is None:
+                self.controller.submit(self.controller.share_window_observation, session, result, self.authority)
+        except windows.ObservationError as exc:
+            self._notice(str(exc))
+        except Exception:
+            self._notice("Window inspection unavailable.")
+        finally:
+            if editor is not None:
+                editor.clear()
+            if picker is not None:
+                picker.deleteLater()
+            if preview is not None:
+                preview.deleteLater()
+            self._inspection_busy = False
+            self._privacy_status()
+            finish()
+
     def _capture(self):
         if not self.controller or not self.controller.session or self.controller.policy.stopped.is_set():
             return self._notice("Connect a desktop conversation first.")
-        kind, ok = QInputDialog.getItem(self, "Capture one frame for review", "Source",
-                                          ["Primary screen", "Camera"], editable=False)
+        kind, ok = QInputDialog.getItem(self, "Capture for review", "Choose a source",
+                                        ["Notepad document frame", "Notepad document text", "Camera"], editable=False)
         if not ok:
             return
         session = self.controller.session
-        if kind == "Primary screen":
-            screen = QApplication.primaryScreen()
-            if screen:
-                self._preview_capture(screen.grabWindow(0), session)
-            return
+        if kind.startswith("Notepad"):
+            return self._inspect_window("frame" if kind.endswith("frame") else "share")
         try:
             from PyQt6.QtMultimedia import QCamera, QMediaCaptureSession, QVideoSink
             if self._camera_session:
@@ -604,26 +969,49 @@ class UltronWebWindow(QMainWindow):
         except (RuntimeError, ImportError):
             self._notice("Camera capture unavailable.")
 
-    def _preview_capture(self, pix, session):
+    def _preview_capture(self, pix, session, validate=None):
         if pix.isNull() or self.controller.policy.stopped.is_set():
             return
         from PyQt6.QtCore import QBuffer, QIODevice
-        pix = pix.scaled(1280, 960, Qt.AspectRatioMode.KeepAspectRatio)
-        dlg = QMessageBox(self)
-        dlg.setText("Share this single frame with the current desktop Gemini conversation?")
-        dlg.setIconPixmap(pix.scaled(400, 300, Qt.AspectRatioMode.KeepAspectRatio))
-        dlg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
-        dlg.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        QTimer.singleShot(40000, dlg.reject)
-        if dlg.exec() != QMessageBox.StandardButton.Yes:
-            return
+        if pix.width() > 1280 or pix.height() > 960:
+            pix = pix.scaled(1280, 960, Qt.AspectRatioMode.KeepAspectRatio)
         buf = QBuffer()
         buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        if pix.save(buf, "JPEG", 75):
-            try:
-                self.controller.submit(self.controller.share_frame, session, bytes(buf.data()), self.authority)
-            except RuntimeError:
-                self._notice("Capture delivery unavailable.")
+        if not pix.save(buf, "JPEG", 75):
+            return self._notice("This frame could not be encoded.")
+        data = bytes(buf.data())
+        outgoing = QPixmap()
+        if not outgoing.loadFromData(data, "JPEG"):
+            return self._notice("This frame could not be previewed.")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Share one frame with the current desktop Gemini conversation?")
+        layout = QVBoxLayout(dlg)
+        scroll = QScrollArea(dlg)
+        frame = QLabel(scroll)
+        frame.setPixmap(outgoing)
+        frame.adjustSize()
+        scroll.setWidget(frame)
+        layout.addWidget(scroll)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        dlg.resize(800, 560)
+        QTimer.singleShot(40000, dlg.reject)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        frame.clear()
+        dlg.deleteLater()
+        if not accepted:
+            return
+        if self.controller.policy.stopped.is_set() or self.controller.session is not session:
+            return
+        if validate:
+            validate()
+        try:
+            self.controller.submit(self.controller.share_frame, session, data, self.authority)
+        except RuntimeError:
+            self._notice("Capture delivery unavailable.")
 
     def _input_status(self, active):
         self._mic_active = bool(active) and not self._muted
@@ -635,7 +1023,8 @@ class UltronWebWindow(QMainWindow):
             return
         mic = "off" if self._muted else "active" if self._mic_active else "requested"
         camera = "active" if self._camera_session else "off"
-        self.privacy.setText(f" PC mic {mic} · Camera {camera} · Screen off ")
+        screen = "inspecting selected window" if self._inspection_busy else "off"
+        self.privacy.setText(f" PC mic {mic} · Camera {camera} · Screen {screen} ")
 
     def _on_title_changed(self, title: str):
         if self._web.url() == QUrl.fromLocalFile(str(BASE_DIR / "dashboard/static/app.html")) and title.startswith("CMD:"):
@@ -779,6 +1168,12 @@ class UltronUI:
         self._win.on_interrupt = cb
 
     async def review(self, preview, request=None):
+        if not hasattr(self, "_review_lock"):
+            self._review_lock = asyncio.Lock()
+        async with self._review_lock:
+            return await self._review_serial(preview, request)
+
+    async def _review_serial(self, preview, request):
         import concurrent.futures
         future = concurrent.futures.Future()
         self._win._review_sig.emit((preview, request), future)
@@ -786,6 +1181,36 @@ class UltronUI:
             return await asyncio.wait_for(asyncio.wrap_future(future), 42)
         except TimeoutError:
             return False
+
+    async def select_coding_project(self, name):
+        import concurrent.futures
+
+        future = concurrent.futures.Future()
+        self._win._coding_project_sig.emit(name, future)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(future), 62)
+        except TimeoutError:
+            return ""
+
+    async def review_window_observation(self):
+        import concurrent.futures
+
+        future = concurrent.futures.Future()
+        self._win._window_review_sig.emit(future)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(future), 85)
+        except TimeoutError:
+            return {"approved": False}
+
+    async def create_test_note(self, text, before_effect):
+        import concurrent.futures
+
+        future = concurrent.futures.Future()
+        self._win._test_note_sig.emit(text, before_effect, future)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(future), 125)
+        except TimeoutError:
+            return {"status": "denied", "result": "The note request expired."}
 
     def notify_phone_connected(self) -> None:
         self._win.notify_phone_connected()

@@ -40,7 +40,7 @@ class ProactiveEngine:
     def mark_triggered(self) -> None:
         self._last_triggered = time.monotonic()
 
-    def build_prompt(self, memory: dict) -> str:
+    def build_prompt(self, memory: dict, last_user_speech=None) -> str:
         """
         Builds the context snapshot sent to Gemini.
         Gemini reads it and decides freely what — if anything — to say.
@@ -51,8 +51,8 @@ class ProactiveEngine:
         time_str = now.strftime("%A, %B %d, %Y — %I:%M %p")
         mem_str  = format_memory_for_prompt(memory) or "(no user data stored yet)"
 
-        silence_min = int((time.monotonic() - self._last_triggered +
-                           self.min_silence_secs) // 60)
+        elapsed = self.min_silence_secs if last_user_speech is None else time.monotonic() - last_user_speech
+        silence_min = int(max(0, elapsed) // 60)
 
         return "\n".join([
             "[PROACTIVE_CHECK] You are initiating a proactive check-in.",

@@ -86,15 +86,19 @@ def audio_fixture():
     ("search YouTube for Python tutorials", "open_approved_link",
      "https://www.youtube.com/results?search_query=Python+tutorials"),
 ])
-async def test_exact_typed_desktop_commands_skip_the_model_and_review(text, handoff, expected):
+async def test_exact_typed_desktop_commands_use_native_review_for_external_links(text, handoff, expected):
     ui = MagicMock(review=AsyncMock())
     live = UltronLive(ui)
     native = MagicMock()
     live.policy = Policy(hud=ui.authority, platform=native)
     live.session = session = MagicMock(send_client_content=AsyncMock())
+    ui.review.side_effect = lambda preview, req: live.policy.confirm_from_hud(req, ui.authority)
     await live._send_bound_text(session, text)
     assert getattr(native, handoff).call_args.args[0] == expected
-    ui.review.assert_not_awaited()
+    if handoff in ("open_approved_link", "launch_app"):
+        ui.review.assert_awaited_once()
+    else:
+        ui.review.assert_not_awaited()
     session.send_client_content.assert_not_awaited()
     ui.show_content.assert_called_once_with("ULTRON", "Request handed to Windows.")
 
