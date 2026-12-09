@@ -53,6 +53,9 @@ def desktop_instruction(settings, memory, notes, *, now=None):
     if mem_str:
         parts.append(mem_str)
     parts.append(sys_prompt)
+    parts.append("Use the declared Windows discovery tools to check this computer before reporting a limitation. "
+                 "A discovered reference stays valid only for this desktop session. "
+                 "Do not replace a requested reviewer with an editing agent.")
 
     return "\n".join(parts)
 

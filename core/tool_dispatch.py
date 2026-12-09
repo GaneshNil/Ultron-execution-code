@@ -5,8 +5,9 @@ import secrets
 from dataclasses import dataclass
 from functools import partial
 
+from core import app_catalog
 from core.errors import CapabilityUnavailable, Denied, ExecutionBusy
-from core.policy import Execution, audit
+from core.policy import CURRENT_REQUEST, Execution, audit
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,29 @@ def _observe_completion(future):
         future.exception()
 
 
-async def dispatch_tool(fc, *, policy, workspace, review, session):
+async def _desktop_dispatch(fc, policy, desktop, correlation):
+    risk = policy.request_desktop(fc.name, fc.args if fc.args is not None else {}, correlation)
+    token = CURRENT_REQUEST.set(correlation)
+    try:
+        reply = await desktop(fc)
+        status = reply.response.get("status")
+        if status in ("ok", "partial"):
+            audit("approved", "hud", fc.name, risk)
+        event = {"ok": "completed", "denied": "deny", "pending": "pending", "partial": "partial"}.get(status, "failed")
+        audit(event, "desktop", fc.name, risk)
+        return ToolReply(reply.id, reply.name, {**reply.response, "request_id": correlation})
+    except asyncio.CancelledError:
+        audit("cancelled", "desktop", fc.name, risk)
+        raise
+    except Exception:
+        audit("failed", "desktop", fc.name, risk)
+        return ToolReply(fc.id, fc.name, {"status": "error", "result": "Desktop operation unavailable.",
+                                         "request_id": correlation})
+    finally:
+        CURRENT_REQUEST.reset(token)
+
+
+async def dispatch_tool(fc, *, policy, workspace, review, session, desktop=None):
     request = execution = worker = None
     correlation = secrets.token_urlsafe(18)
     spec = policy.operations.get(fc.name) if isinstance(fc.name, str) else None
@@ -33,11 +56,32 @@ async def dispatch_tool(fc, *, policy, workspace, review, session):
         bound_session = session()
         if bound_session is None:
             raise Denied("No active desktop session.")
+        if desktop is not None:
+            return await _desktop_dispatch(fc, policy, desktop, correlation)
         args = {} if fc.args is None else fc.args
-        request = policy.prepare(fc.name, args, workspace, correlation=correlation)
+        if fc.name == "open_app" or spec and spec.dependency == "host":
+            preparing = asyncio.create_task(asyncio.to_thread(policy.prepare, fc.name, args, workspace,
+                                                              correlation=correlation))
+            try:
+                request = await asyncio.shield(preparing)
+            except asyncio.CancelledError:
+                def retire(future):
+                    _observe_completion(future)
+                    policy.discard(correlation)
+                preparing.add_done_callback(retire)
+                raise
+        else:
+            request = policy.prepare(fc.name, args, workspace, correlation=correlation)
+        risk = request.risk
+        if bound_session is not session():
+            raise Denied("Desktop session changed.")
         if policy.needs_review(request):
             preview = (f"Gemini requests {request.operation}\n{spec.description}"
                        "\nExact arguments\n" + json.dumps(args, ensure_ascii=True, indent=2))
+            if request.selection:
+                preview += "\n" + request.selection.preview()
+            if request.app:
+                preview += "\n" + app_catalog.launch_preview(request.app)
             if request.resource and request.operation == "save_memory":
                 old = workspace.read("memory", args["name"])
                 preview += "\nPrevious value\n" + json.dumps(old.decode())
@@ -45,7 +89,7 @@ async def dispatch_tool(fc, *, policy, workspace, review, session):
                 preview += "\nFile SHA-256 " + request.resource
             if not await review(preview, request):
                 audit("cancelled", "hud", request.operation, risk, request.id)
-                raise Denied()
+                raise Denied("Cancelled by user.")
         if bound_session is not session():
             raise Denied("Desktop session changed.")
 
@@ -74,6 +118,9 @@ async def dispatch_tool(fc, *, policy, workspace, review, session):
         elif request:
             audit("cancelled", "model", request.operation, risk, request.id)
         raise
+    except app_catalog.LaunchUnverified as exc:
+        status, code, result = "indeterminate", "unverified", str(exc)
+        details["retryable"] = False
     except ExecutionBusy as exc:
         result = str(exc)
         code = "busy"

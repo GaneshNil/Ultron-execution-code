@@ -256,7 +256,7 @@ body.emergency-active .emergency-top-banner {
         <div style="position:absolute;top:50%;left:50%;width:100%;height:100%;transform-origin:0 0;background:conic-gradient(from 0deg, transparent 0deg, transparent 310deg, var(--l) 360deg);animation:radarSweepRotate 3.5s linear infinite"></div>
         <div style="position:absolute;top:28%;left:62%;width:6px;height:6px;background:var(--h);border-radius:50%;box-shadow:0 0 8px var(--r);animation:blipFlash 1.4s infinite"></div>
         <div style="position:absolute;top:68%;left:32%;width:5px;height:5px;background:var(--r);border-radius:50%;box-shadow:0 0 6px var(--r);animation:blipFlash 2s infinite"></div>
-        <span style="position:absolute;bottom:3px;right:6px;font:9px Consolas,monospace;color:var(--m)">RADAR ACTIVE • 02 TARGETS</span>
+        <span style="position:absolute;bottom:3px;right:6px;font:9px Consolas,monospace;color:var(--m)">RADAR ACTIVE</span>
       </div>
     </section>
   </aside>
@@ -280,6 +280,7 @@ body.emergency-active .emergency-top-banner {
       <div class="data">
         <span>MODE</span><b id="mode-readout">OBSERVING</b>
         <span>VOICE</span><b id="voice-readout">READY</b>
+        <span id="workflow-label" hidden>WORKFLOW</span><b id="workflow-readout" aria-live="polite" hidden></b>
         <span>BLOOM</span><b>ENABLED</b>
         <span>SCAN RATE</span><b>02.7 HZ</b>
       </div>

@@ -145,6 +145,28 @@ class DashboardTests(IsolatedAsyncioTestCase):
             self.assertEqual((await events.get())["type"],"websocket.close")
         self.assertEqual((await self.c.post("/api/device-login")).status_code,401)
 
+    async def test_workflow_progress_replays_only_sanitized_values_to_status_socket(self):
+        progress = {"type": "workflow", "state": "awaiting_approval", "finished": 0, "total": 2}
+        await self.s.broadcast({**progress, "objective": "private objective", "id": "private-id"})
+        for invalid in ({"state": []}, {"state": "private state"}, {"finished": True}, {"total": 0},
+                        {"total": 13}, {"finished": 3}, {"finished": -1}, {"total": 2.0}):
+            await self.s.broadcast({**progress, **invalid})
+        token = await self.pair(("files",))
+        async with self.socket("/ws", token=token) as (_, events):
+            self.assertEqual((await events.get())["type"], "websocket.close")
+        token = await self.pair()
+        async with self.socket("/ws", token=token) as (q, events):
+            self.assertEqual((await events.get())["type"], "websocket.accept")
+            self.assertEqual(json.loads((await events.get())["text"]), progress)
+            updated = {**progress, "state": "running", "finished": 1}
+            await self.s.broadcast({**updated, "text": "fixture contents"})
+            self.assertEqual(json.loads((await events.get())["text"]), updated)
+            await q.put({"type": "websocket.receive", "text": json.dumps({**updated, "state": "completed"})})
+            self.assertEqual((await events.get())["type"], "websocket.close")
+        async with self.socket("/ws", token=token) as (_, events):
+            self.assertEqual((await events.get())["type"], "websocket.accept")
+            self.assertEqual(json.loads((await events.get())["text"]), updated)
+
     async def test_status_delivery_does_not_wait_for_another_device(self):
         release = asyncio.Event()
         received = asyncio.Event()

@@ -2,9 +2,9 @@
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from urllib.parse import urlencode
 
+from core import app_catalog
 from core.desktop_platform import DesktopPlatform
 from core.errors import CapabilityUnavailable, Denied
 from core.tools import OPERATIONS
@@ -14,7 +14,7 @@ from core.tools import OPERATIONS
 class _Permit:
     owner: object
     action: str
-    value: str
+    value: object
     before_effect: Callable[[], None]
 
 
@@ -33,14 +33,13 @@ class WindowsDesktop:
 
     def launch_app(self, app_name, authority=None):
         self._check_permit(authority, "app_launch", app_name)
-        import subprocess
-
-        import win32api
-
-        exe = {"notepad": "notepad.exe", "calculator": "calc.exe"}[app_name]
-        path = Path(win32api.GetSystemDirectory()) / exe
-        self._check_permit(authority, "app_launch", app_name)
-        subprocess.Popen([str(path)], cwd=str(path.parent), close_fds=True)
+        if isinstance(app_name, str):
+            app = app_catalog.resolve_app(app_catalog.discover_apps(), app_name)
+            if app.id not in app_catalog.BASIC_IDS:
+                raise Denied("Basic app identity changed. Review this launch again.")
+        else:
+            app = app_name
+        return app_catalog.launch_app(app, authority.before_effect)
 
     def adjust_volume(self, action, authority=None):
         self._check_permit(authority, "volume", action)
@@ -75,13 +74,15 @@ class _NativeExecutor:
 
         name = request.operation
         if name == "open_app":
-            value, handoff = args["app_name"], platform.launch_app
+            value, handoff = request.app or args["app_name"].strip().casefold(), platform.launch_app
         elif name == "desktop_control":
             value, handoff = args["action"], platform.adjust_volume
         else:
             value, handoff = _approved_url(name, args), platform.open_approved_link
         before_effect()
-        handoff(value, _Permit(owner, spec.native_capability, value, before_effect))
+        result = handoff(value, _Permit(owner, spec.native_capability, value, before_effect))
+        if name == "open_app" and isinstance(result, str):
+            return result
         if name == "send_message":
             return "Opened message draft. The user must review and send."
         return "Request handed to Windows."

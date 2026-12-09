@@ -3,6 +3,10 @@
 let ws, emergency = false, reminders = [];
 const $ = id => document.getElementById(id);
 const local = location.protocol === 'file:';
+if (local) {
+  document.querySelectorAll('[data-action="toggleVoiceListening"], [data-action="openModal-files"]')
+    .forEach(button => { button.style.display = 'none'; });
+}
 const proof = local ? '' : sessionStorage.getItem('ultron_proof') || '';
 const api = (path, options = {}) => fetch(path, {...options, headers: {...options.headers, 'X-Ultron-Session':proof}});
 let audioSocket, audioContext, phoneStream, capturePending = false;
@@ -482,7 +486,21 @@ window.refreshFiles = async () => {
 };
 
 window.receiveTelemetry = m => receive(m);
+const workflowStates = {
+  awaiting_approval: 'Awaiting approval', running: 'Running', paused: 'Paused',
+  cancelling: 'Cancelling', completed: 'Completed', partially_completed: 'Partially completed',
+  failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted', blocked: 'Blocked'
+};
 function receive(m) {
+  if (m.type === 'workflow') {
+    if (typeof m.state !== 'string' || !Object.hasOwn(workflowStates, m.state) || !Number.isInteger(m.finished)
+        || !Number.isInteger(m.total) || m.total < 1 || m.total > 12
+        || m.finished < 0 || m.finished > m.total) return;
+    $('workflow-label').hidden = false;
+    $('workflow-readout').hidden = false;
+    $('workflow-readout').textContent = `${workflowStates[m.state]} · ${m.finished}/${m.total}`;
+    return;
+  }
   if (m.type === 'assistant_response') updateAIState('READY');
   if (m.state || m.type === 'state') updateAIState(m.state || m.type);
   if (m.speaker || ['log', 'speech_recognized', 'assistant_response', 'sys'].includes(m.type)) {
@@ -524,6 +542,8 @@ async function connect() {
     try { receive(JSON.parse(e.data)); } catch {}
   };
   ws.onclose = () => {
+    $('workflow-label').hidden = true;
+    $('workflow-readout').hidden = true;
     if (playback) playback.close().catch(() => {});
     playback = null; playbackAt = 0;
     stopPhoneMic();

@@ -1,4 +1,5 @@
 """A bounded logical file workspace. Supplied names never become filesystem paths."""
+import json
 import re
 import sqlite3
 import stat
@@ -84,6 +85,28 @@ class Workspace:
         self._db = sqlite3.connect(db, timeout=1, check_same_thread=False)
         self._db.execute("""CREATE TABLE IF NOT EXISTS files
             (owner TEXT, name TEXT COLLATE NOCASE, data BLOB NOT NULL, PRIMARY KEY(owner,name))""")
+        self._db.execute("""CREATE TABLE IF NOT EXISTS workflows
+            (id TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL)""")
+
+    def save_workflow(self, snapshot):
+        # Snapshots from Workflow.checkpoint contain state and operation names only.
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO workflows VALUES(?,?) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot",
+                             (snapshot["id"], json.dumps(snapshot)))
+            self._db.execute("DELETE FROM workflows WHERE rowid NOT IN (SELECT rowid FROM workflows ORDER BY rowid DESC LIMIT 12)")
+
+    def workflow_history(self):
+        with self._lock:
+            rows = self._db.execute("SELECT snapshot FROM workflows ORDER BY rowid DESC").fetchall()
+        records = [json.loads(row[0]) for row in rows]
+        for record in records:
+            if record["status"] in ("awaiting_approval", "running", "paused", "cancelling"):
+                record["status"] = "interrupted"
+                for step in record["steps"]:
+                    if step["status"] in ("pending", "running"):
+                        step["status"] = "interrupted" if step["status"] == "running" else "cancelled"
+                        step["detail"] = "Check existing effects before starting a new plan."
+        return records
 
     def close(self):
         with self._lock:
