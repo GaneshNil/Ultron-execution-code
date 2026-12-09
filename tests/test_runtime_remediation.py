@@ -330,6 +330,7 @@ def test_stdlib_regressions_distinguish_same_named_functions(tmp_path):
     assert len(passed) == len(failed) == 1 and passed != failed
 
 
+@WINDOWS
 @pytest.mark.anyio
 async def test_two_native_review_requests_are_ordered():
     from ui import UltronUI
