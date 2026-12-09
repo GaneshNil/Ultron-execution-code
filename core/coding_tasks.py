@@ -233,6 +233,7 @@ async def _diagnostics(stream):
 
 async def _run_cli(executable, arguments, project, prompt, seconds):
     """Provide the prompt only after owning the Windows process tree."""
+    import pywintypes
     import win32api
     import win32con
     import win32job
@@ -253,13 +254,18 @@ async def _run_cli(executable, arguments, project, prompt, seconds):
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             diagnostic = asyncio.create_task(_diagnostics(process.stderr))
-            handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
-                                          False, process.pid)
             try:
-                win32job.AssignProcessToJobObject(job, handle)
-                assigned = True
-            finally:
-                handle.Close()
+                handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
+                                              False, process.pid)
+                try:
+                    win32job.AssignProcessToJobObject(job, handle)
+                    assigned = True
+                finally:
+                    handle.Close()
+            except pywintypes.error as error:
+                raise CodingTaskError(
+                    "Windows could not attach the CLI to its job object. No task input was sent."
+                ) from error
             if prompt:
                 process.stdin.write(prompt.encode("utf-8"))
                 await process.stdin.drain()

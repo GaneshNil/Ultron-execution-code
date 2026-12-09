@@ -43,9 +43,33 @@ def codex_turn(session_id, report):
 class CodingTaskTests(IsolatedAsyncioTestCase):
     @skipUnless(sys.platform == "win32", "Windows job object")
     async def test_windows_process_runner_returns_stdout(self):
-        code, output = await _run_cli(Path(sys.executable), ["-c", "print('Worker ready')"],
-                                      Path.cwd(), "", 10)
+        # Keep the child alive until the runner has attached it to the job and
+        # delivered stdin. A print-and-exit child can finish before attachment.
+        script = "import sys; print(sys.stdin.read())"
+        code, output = await _run_cli(Path(sys.executable), ["-I", "-c", script],
+                                      Path.cwd(), "Worker ready", 10)
         self.assertEqual((code, output.strip()), (0, b"Worker ready"))
+
+    @skipUnless(sys.platform == "win32", "Windows job object")
+    async def test_windows_job_attachment_denial_prevents_sending_task_input(self):
+        import pywintypes
+
+        process = MagicMock(pid=123, returncode=None)
+        process.stderr.read = AsyncMock(return_value=b"")
+        process.communicate = AsyncMock()
+        handle = MagicMock()
+        with (
+            patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
+            patch("win32api.OpenProcess", return_value=handle),
+            patch("win32job.AssignProcessToJobObject",
+                  side_effect=pywintypes.error(5, "AssignProcessToJobObject", "Access is denied.")),
+            self.assertRaisesRegex(CodingTaskError, "No task input was sent"),
+        ):
+            await _run_cli(Path(sys.executable), [], Path.cwd(), "fixture", 10)
+        process.stdin.write.assert_not_called()
+        process.kill.assert_called_once_with()
+        process.communicate.assert_awaited_once_with()
+        handle.Close.assert_called_once_with()
 
     async def test_codex_receives_followup_in_same_session_after_review(self):
         session_id = str(uuid4())
